@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import html
 import logging
+import math
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -22,6 +24,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_CACHED_PAGES = 8
 DEFAULT_MAX_CACHED_LEVELS = 2
 DEFAULT_MAX_LEVEL_CACHE_BYTES = 128 * 1024 * 1024
+_STACK_AXES = ("Q", "I", "T", "Z")
 
 
 def _extract_physical_pixel_metadata(
@@ -32,18 +35,28 @@ def _extract_physical_pixel_metadata(
     size_y = None
     try:
         ome_meta = getattr(tif, "ome_metadata", None)
-        if isinstance(ome_meta, str) and "PhysicalSizeX" in ome_meta:
+        if isinstance(ome_meta, str) and (
+            "PhysicalSizeX" in ome_meta or "PhysicalSizeY" in ome_meta
+        ):
             import re
 
             match_x = re.search(r'PhysicalSizeX="([^"]+)"', ome_meta)
             match_y = re.search(r'PhysicalSizeY="([^"]+)"', ome_meta)
-            match_unit = re.search(r'PhysicalSizeXUnit="([^"]+)"', ome_meta)
+            match_unit = re.search(r'PhysicalSizeXUnit="([^"]+)"', ome_meta) or (
+                re.search(r'PhysicalSizeYUnit="([^"]+)"', ome_meta)
+            )
             if match_x:
-                size_x = float(match_x.group(1))
+                val_x = float(match_x.group(1))
+                if math.isfinite(val_x) and val_x > 0.0:
+                    size_x = val_x
             if match_y:
-                size_y = float(match_y.group(1))
+                val_y = float(match_y.group(1))
+                if math.isfinite(val_y) and val_y > 0.0:
+                    size_y = val_y
             if match_unit:
-                unit = match_unit.group(1)
+                raw_unit = html.unescape(match_unit.group(1)).strip()
+                if raw_unit:
+                    unit = raw_unit
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         logger.debug("Could not parse OME physical pixel metadata", exc_info=True)
     return size_x, size_y, unit
@@ -54,20 +67,90 @@ def _is_missing_codec_error(exc: Exception) -> bool:
     return "imagecodecs" in message or "requires the 'imagecodecs' package" in message
 
 
-def _normalize_tiff_array_axes(arr: np.ndarray, axes: str = "") -> np.ndarray:
+def _is_memmap_backed(arr: Any) -> bool:
+    current = arr
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (
+            isinstance(current, np.memmap)
+            or getattr(current, "_mmap", None) is not None
+        ):
+            return True
+        current = getattr(current, "base", None)
+    return False
+
+
+def _normalize_tiff_array_axes(
+    arr: np.ndarray, axes: str = "", *, page_index: int = 0
+) -> np.ndarray:
     normalized = np.asarray(arr)
-    while normalized.ndim > 3:
-        normalized = normalized[0]
-    trimmed_axes = str(axes or "").upper()
-    if trimmed_axes:
-        trimmed_axes = trimmed_axes[-normalized.ndim :]
+    raw_axes = str(axes or "").upper()
+    page_used = False
+
     if (
-        normalized.ndim == 3
-        and normalized.shape[0] in (3, 4)
-        and normalized.shape[-1] not in (3, 4)
-        and (not trimmed_axes or trimmed_axes[:1] in {"S", "C"})
+        raw_axes
+        and len(raw_axes) == normalized.ndim
+        and "Y" in raw_axes
+        and "X" in raw_axes
     ):
-        normalized = np.moveaxis(normalized, 0, -1)
+        keep_axes: list[str] = []
+        indexer: list[Any] = []
+        for dim_idx, ax in enumerate(raw_axes):
+            dim_size = int(normalized.shape[dim_idx])
+            if ax in {"Y", "X", "C", "S"}:
+                indexer.append(slice(None))
+                keep_axes.append(ax)
+            elif ax in _STACK_AXES and not page_used and dim_size > 1:
+                indexer.append(min(max(0, int(page_index)), dim_size - 1))
+                page_used = True
+            else:
+                indexer.append(0)
+        if len(keep_axes) < normalized.ndim:
+            normalized = normalized[tuple(indexer)]
+        rem_axes = "".join(keep_axes)
+        if normalized.ndim == 3:
+            c_axis = "S" if "S" in rem_axes else ("C" if "C" in rem_axes else "")
+            if c_axis and "Y" in rem_axes and "X" in rem_axes:
+                perm = (
+                    rem_axes.index("Y"),
+                    rem_axes.index("X"),
+                    rem_axes.index(c_axis),
+                )
+                if perm != (0, 1, 2):
+                    normalized = np.transpose(normalized, perm)
+        elif normalized.ndim == 2 and rem_axes == "XY":
+            normalized = np.transpose(normalized, (1, 0))
+    else:
+        while normalized.ndim > 3:
+            dim_size = int(normalized.shape[0])
+            if not page_used and dim_size > 1:
+                idx = min(max(0, int(page_index)), dim_size - 1)
+                page_used = True
+            else:
+                idx = 0
+            normalized = normalized[idx]
+        trimmed_axes = raw_axes[-normalized.ndim :] if raw_axes else ""
+        if normalized.ndim == 3:
+            if trimmed_axes[:1] in {"S", "C"}:
+                normalized = np.moveaxis(normalized, 0, -1)
+            elif (
+                not trimmed_axes
+                and normalized.shape[0] in (3, 4)
+                and normalized.shape[-1] not in (3, 4)
+            ):
+                normalized = np.moveaxis(normalized, 0, -1)
+
+    if normalized.ndim == 3 and normalized.shape[-1] == 1:
+        normalized = normalized[:, :, 0]
+
+    # Detach views that would otherwise pin a much larger decoded stack in RAM.
+    if (
+        normalized.base is not None
+        and not _is_memmap_backed(normalized)
+        and int(getattr(normalized.base, "nbytes", 0)) > int(normalized.nbytes)
+    ):
+        normalized = np.array(normalized, copy=True)
     return normalized
 
 
@@ -104,6 +187,7 @@ class TiffFileBackend(LargeImageBackend):
         self._max_level_cache_bytes: int = max(0, int(max_level_cache_bytes))
         self._page_array_cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._cache_lock = threading.RLock()
+        self._closed = False
         self._memmap_failure_logged_levels: set[int] = set()
         self._zarr_failed_levels: set[int] = set()
         self._tile_read_failed_levels: set[int] = set()
@@ -122,9 +206,12 @@ class TiffFileBackend(LargeImageBackend):
         return TiffFileBackend(path)
 
     def _require_path(self) -> Path:
-        if self.path is None:
-            raise ValueError("Backend is not opened")
-        return self.path
+        with self._cache_lock:
+            if self._closed:
+                raise RuntimeError("TiffFileBackend is closed")
+            if self.path is None:
+                raise ValueError("Backend is not opened")
+            return self.path
 
     @staticmethod
     def _series_level(series: Any, level: int = 0) -> Any:
@@ -149,6 +236,24 @@ class TiffFileBackend(LargeImageBackend):
         target = cls._series_level(series, level=level)
         shape = tuple(int(v) for v in getattr(target, "shape", ()) or ())
         axes = str(getattr(target, "axes", "") or "").upper()
+        if axes and len(axes) == len(shape) and "Y" in axes and "X" in axes:
+            keep = [
+                (shape[i], ax)
+                for i, ax in enumerate(axes)
+                if ax in {"Y", "X", "C", "S"}
+            ]
+            shape = tuple(v for v, _ in keep)
+            axes = "".join(ax for _, ax in keep)
+            if len(shape) == 3:
+                c_ax = "S" if "S" in axes else ("C" if "C" in axes else "")
+                if c_ax and "Y" in axes and "X" in axes:
+                    yi, xi, ci = axes.index("Y"), axes.index("X"), axes.index(c_ax)
+                    shape = (shape[yi], shape[xi], shape[ci])
+                    axes = f"YX{c_ax}"
+            elif len(shape) == 2 and axes == "XY":
+                shape = (shape[1], shape[0])
+                axes = "YX"
+            return shape, axes
         while len(shape) > 3:
             shape = shape[1:]
             if axes:
@@ -156,10 +261,8 @@ class TiffFileBackend(LargeImageBackend):
         if axes and len(axes) > len(shape):
             axes = axes[-len(shape) :]
         if len(shape) == 3:
-            if (
-                shape[0] in (3, 4)
-                and shape[-1] not in (3, 4)
-                and (not axes or axes[:1] in {"S", "C"})
+            if axes[:1] in {"S", "C"} or (
+                not axes and shape[0] in (3, 4) and shape[-1] not in (3, 4)
             ):
                 shape = (shape[1], shape[2], shape[0])
                 if len(axes) == 3:
@@ -236,7 +339,9 @@ class TiffFileBackend(LargeImageBackend):
             series_axes = (
                 self._series_axes(series, level=0) if series is not None else ""
             )
-            if len(tif.pages) <= 1 and stack_axis is not None:
+            if stack_axis is not None and (
+                len(tif.pages) <= 1 or len(tif.pages) != int(stack_axis[1])
+            ):
                 axis_index = int(stack_axis[0])
                 arr = self._series_page_array_from_stack(
                     series, normalized_page, axis_index=axis_index
@@ -258,34 +363,66 @@ class TiffFileBackend(LargeImageBackend):
         with self._cache_lock:
             self._page_array_cache[normalized_page] = arr
             self._page_array_cache.move_to_end(normalized_page)
-            while len(self._page_array_cache) > self._max_cached_pages:
+            while len(self._page_array_cache) > self._max_cached_pages or (
+                self._max_level_cache_bytes > 0
+                and len(self._page_array_cache) > 1
+                and sum(
+                    int(getattr(item, "nbytes", 0))
+                    for item in self._page_array_cache.values()
+                )
+                > self._max_level_cache_bytes
+            ):
                 self._page_array_cache.popitem(last=False)
         return arr
 
     def _raw_memmap_level_array(self, level: int = 0) -> np.ndarray | None:
+        lvl = int(level)
+        if lvl < 0:
+            raise IndexError(f"Invalid TIFF pyramid level: {level}")
         with self._cache_lock:
-            cached = self._raw_level_memmap_cache.get(level)
+            if self._closed:
+                raise RuntimeError("TiffFileBackend is closed")
+            cached = self._raw_level_memmap_cache.get(lvl)
             if cached is not None:
                 return cached
         path = self._require_path()
         try:
-            raw_mm = __import__("tifffile").memmap(path, series=0, level=level)
+            raw_mm = __import__("tifffile").memmap(path, series=0, level=lvl)
             arr = raw_mm if isinstance(raw_mm, np.ndarray) else np.asarray(raw_mm)
         except Exception as exc:
             with self._cache_lock:
-                first_failure = level not in self._memmap_failure_logged_levels
+                first_failure = lvl not in self._memmap_failure_logged_levels
                 if first_failure:
-                    self._memmap_failure_logged_levels.add(level)
+                    self._memmap_failure_logged_levels.add(lvl)
             if first_failure:
                 logger.info(
                     "Large TIFF tifffile memmap unavailable path=%s level=%d reason=%s",
                     str(path),
-                    int(level),
+                    lvl,
                     str(exc),
                 )
             return None
+        duplicate_mmaps: list[Any] = []
         with self._cache_lock:
-            self._raw_level_memmap_cache[level] = arr
+            if self._closed:
+                duplicate_mmaps = self._collect_memmap_handles([arr])
+                arr = None  # type: ignore[assignment]
+            else:
+                existing = self._raw_level_memmap_cache.get(lvl)
+                if existing is not None:
+                    duplicate_mmaps = self._collect_memmap_handles([arr])
+                    arr = existing
+                else:
+                    self._raw_level_memmap_cache[lvl] = arr
+        for mmap_obj in duplicate_mmaps:
+            close_fn = getattr(mmap_obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (BufferError, OSError, RuntimeError, ValueError):
+                    pass
+        if arr is None:
+            raise RuntimeError("TiffFileBackend is closed")
         return arr
 
     def _series_page_array_from_stack(
@@ -311,41 +448,75 @@ class TiffFileBackend(LargeImageBackend):
             frame = image.copy()
         return _normalize_tiff_array_axes(np.asarray(frame))
 
-    def _memmap_level_array(self, level: int = 0) -> np.ndarray | None:
+    def _memmap_level_array(
+        self, level: int = 0, *, page_index: int = 0
+    ) -> np.ndarray | None:
+        lvl = int(level)
+        if lvl < 0:
+            raise IndexError(f"Invalid TIFF pyramid level: {level}")
+        use_page_key = self.get_page_count() > 1
         with self._cache_lock:
-            cached = self._level_memmap_cache.get(level)
-            if cached is not None:
-                return cached
-        raw_arr = self._raw_memmap_level_array(level=level)
+            if not use_page_key:
+                cached = self._level_memmap_cache.get(lvl)
+                if cached is not None:
+                    return cached
+        raw_arr = self._raw_memmap_level_array(level=lvl)
         if raw_arr is None:
             return None
         path = self._require_path()
         with __import__("tifffile").TiffFile(path) as tif:
             series = tif.series[0] if tif.series else None
-            axes = self._series_axes(series, level=level) if series is not None else ""
-        arr = _normalize_tiff_array_axes(raw_arr, axes)
-        with self._cache_lock:
-            self._level_memmap_cache[level] = arr
+            axes = self._series_axes(series, level=lvl) if series is not None else ""
+        arr = _normalize_tiff_array_axes(raw_arr, axes, page_index=page_index)
+        if not use_page_key:
+            with self._cache_lock:
+                self._level_memmap_cache[lvl] = arr
         return arr
 
-    def _zarr_level_entry(self, level: int = 0) -> tuple[Any, str] | None:
+    def _invalidate_zarr_level(self, level: int) -> None:
+        removed_store = None
         with self._cache_lock:
-            cached = self._level_zarr_cache.get(level)
+            self._zarr_failed_levels.add(level)
+            entry = self._level_zarr_cache.pop(level, None)
+            if entry is not None:
+                removed_store = entry[0]
+        if removed_store is not None:
+            close_fn = getattr(removed_store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (OSError, RuntimeError, ValueError):
+                    logger.debug("Failed closing invalidated zarr store", exc_info=True)
+
+    def _zarr_level_entry(self, level: int = 0) -> tuple[Any, str] | None:
+        lvl = int(level)
+        if lvl < 0:
+            raise IndexError(f"Invalid TIFF pyramid level: {level}")
+        with self._cache_lock:
+            if self._closed:
+                raise RuntimeError("TiffFileBackend is closed")
+            if lvl in self._zarr_failed_levels:
+                return None
+            cached = self._level_zarr_cache.get(lvl)
             if cached is not None:
                 return cached[1], cached[2]
-            if level in self._zarr_failed_levels:
-                return None
         path = self._require_path()
         store = None
         try:
             import tifffile
             import zarr
 
-            store = tifffile.imread(path, series=0, level=level, aszarr=True)
+            with tifffile.TiffFile(path) as tif:
+                series = tif.series[0] if tif.series else None
+                axes = (
+                    self._series_axes(series, level=lvl) if series is not None else ""
+                )
+            store = tifffile.imread(path, series=0, level=lvl, aszarr=True)
             z_obj = zarr.open(store, mode="r")
             if not hasattr(z_obj, "shape"):
+                keys = (str(lvl), "0") if lvl == 0 else (str(lvl),)
                 sub = None
-                for key in (str(level), "0"):
+                for key in keys:
                     try:
                         cand = z_obj[key]
                         if hasattr(cand, "shape"):
@@ -358,11 +529,15 @@ class TiffFileBackend(LargeImageBackend):
                 z_arr = sub
             else:
                 z_arr = z_obj
-            with tifffile.TiffFile(path) as tif:
-                series = tif.series[0] if tif.series else None
-                axes = (
-                    self._series_axes(series, level=level) if series is not None else ""
-                )
+        except IndexError:
+            if store is not None:
+                close_fn = getattr(store, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+            raise
         except Exception as exc:
             if store is not None:
                 close_fn = getattr(store, "close", None)
@@ -372,16 +547,24 @@ class TiffFileBackend(LargeImageBackend):
                     except (OSError, RuntimeError, ValueError):
                         pass
             with self._cache_lock:
-                self._zarr_failed_levels.add(level)
+                self._zarr_failed_levels.add(lvl)
             logger.debug(
                 "Large TIFF tifffile zarr chunk reader unavailable path=%s level=%d reason=%s",
                 str(path),
-                int(level),
+                lvl,
                 str(exc),
             )
             return None
         with self._cache_lock:
-            existing = self._level_zarr_cache.get(level)
+            if self._closed:
+                close_fn = getattr(store, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                raise RuntimeError("TiffFileBackend is closed")
+            existing = self._level_zarr_cache.get(lvl)
             if existing is not None:
                 close_fn = getattr(store, "close", None)
                 if callable(close_fn):
@@ -390,66 +573,145 @@ class TiffFileBackend(LargeImageBackend):
                     except (OSError, RuntimeError, ValueError):
                         pass
                 return existing[1], existing[2]
-            self._level_zarr_cache[level] = (store, z_arr, axes)
+            self._level_zarr_cache[lvl] = (store, z_arr, axes)
             return z_arr, axes
 
+    def _build_zarr_spatial_index(
+        self,
+        raw_shape: tuple[int, ...],
+        raw_axes: str,
+        *,
+        y_slice: slice,
+        x_slice: slice,
+        page_index: int = 0,
+    ) -> tuple[tuple[Any, ...], str, int, int, int | None] | None:
+        if len(raw_shape) < 2:
+            return None
+        axes_upper = str(raw_axes or "").upper()
+        if (
+            axes_upper
+            and len(axes_upper) == len(raw_shape)
+            and "Y" in axes_upper
+            and "X" in axes_upper
+        ):
+            y_idx = axes_upper.index("Y")
+            x_idx = axes_upper.index("X")
+            c_idx = (
+                axes_upper.index("S")
+                if "S" in axes_upper
+                else (axes_upper.index("C") if "C" in axes_upper else None)
+            )
+            indexer: list[Any] = []
+            out_axes: list[str] = []
+            page_used = False
+            for i, ax in enumerate(axes_upper):
+                if i == y_idx:
+                    indexer.append(y_slice)
+                    out_axes.append("Y")
+                elif i == x_idx:
+                    indexer.append(x_slice)
+                    out_axes.append("X")
+                elif c_idx is not None and i == c_idx:
+                    indexer.append(slice(None))
+                    out_axes.append(ax)
+                elif ax in _STACK_AXES and not page_used and raw_shape[i] > 1:
+                    indexer.append(min(max(0, int(page_index)), raw_shape[i] - 1))
+                    page_used = True
+                else:
+                    indexer.append(0)
+            return tuple(indexer), "".join(out_axes), y_idx, x_idx, c_idx
+
+        prefix_dims = max(0, len(raw_shape) - 3)
+        tail_shape = raw_shape[prefix_dims:]
+        tail_axes = axes_upper[-len(tail_shape) :] if axes_upper else ""
+        if len(tail_shape) == 3 and (
+            tail_axes[:1] in {"S", "C"}
+            or (
+                not tail_axes
+                and tail_shape[0] in (3, 4)
+                and tail_shape[-1] not in (3, 4)
+            )
+        ):
+            y_rel, x_rel, c_rel = 1, 2, 0
+        elif len(tail_shape) == 3 and tail_shape[-1] in (3, 4):
+            y_rel, x_rel, c_rel = 0, 1, 2
+        elif len(tail_shape) >= 2:
+            y_rel, x_rel = len(tail_shape) - 2, len(tail_shape) - 1
+            c_rel = (
+                (set(range(len(tail_shape))) - {y_rel, x_rel}).pop()
+                if len(tail_shape) == 3
+                else None
+            )
+        else:
+            return None
+
+        prefix_idx: list[Any] = []
+        page_used = False
+        for i in range(prefix_dims):
+            if not page_used and raw_shape[i] > 1:
+                prefix_idx.append(min(max(0, int(page_index)), raw_shape[i] - 1))
+                page_used = True
+            else:
+                prefix_idx.append(0)
+        index = prefix_idx + [slice(None)] * len(tail_shape)
+        index[prefix_dims + y_rel] = y_slice
+        index[prefix_dims + x_rel] = x_slice
+        return (
+            tuple(index),
+            tail_axes,
+            prefix_dims + y_rel,
+            prefix_dims + x_rel,
+            (prefix_dims + c_rel) if c_rel is not None else None,
+        )
+
     def _read_region_via_zarr(
-        self, x: int, y: int, w: int, h: int, level: int = 0
+        self, x: int, y: int, w: int, h: int, level: int = 0, *, page_index: int = 0
     ) -> np.ndarray | None:
         entry = self._zarr_level_entry(level=level)
         if entry is None:
             return None
         z_arr, axes = entry
         raw_shape = tuple(int(v) for v in getattr(z_arr, "shape", ()) or ())
-        if len(raw_shape) < 2:
+        layout = self._build_zarr_spatial_index(
+            raw_shape,
+            axes,
+            y_slice=slice(None),
+            x_slice=slice(None),
+            page_index=page_index,
+        )
+        if layout is None:
             return None
-        prefix_dims = max(0, len(raw_shape) - 3)
-        tail_shape = raw_shape[prefix_dims:]
-        raw_axes = str(axes or "").upper()
-        tail_axes = raw_axes[-len(tail_shape) :] if raw_axes else ""
-
-        if (
-            tail_axes
-            and len(tail_axes) == len(tail_shape)
-            and "Y" in tail_axes
-            and "X" in tail_axes
-        ):
-            y_rel = tail_axes.index("Y")
-            x_rel = tail_axes.index("X")
-        elif (
-            len(tail_shape) == 3
-            and tail_shape[0] in (3, 4)
-            and tail_shape[-1] not in (3, 4)
-            and (not tail_axes or tail_axes[:1] in {"S", "C"})
-        ):
-            y_rel, x_rel = 1, 2
-        elif len(tail_shape) == 3 and tail_shape[-1] in (3, 4):
-            y_rel, x_rel = 0, 1
-        elif len(tail_shape) >= 2:
-            y_rel, x_rel = len(tail_shape) - 2, len(tail_shape) - 1
-        else:
-            return None
-
-        img_h = int(tail_shape[y_rel])
-        img_w = int(tail_shape[x_rel])
+        _dummy_idx, out_axes, y_idx, x_idx, c_idx = layout
+        img_h = int(raw_shape[y_idx])
+        img_w = int(raw_shape[x_idx])
         x0 = max(0, int(x))
         y0 = max(0, int(y))
         x1 = min(int(x + w), img_w)
         y1 = min(int(y + h), img_h)
         if x1 <= x0 or y1 <= y0:
-            if len(tail_shape) == 3:
-                c_rel = (set(range(3)) - {y_rel, x_rel}).pop()
-                return np.zeros((0, 0, int(tail_shape[c_rel])), dtype=z_arr.dtype)
+            if c_idx is not None and int(raw_shape[c_idx]) > 1:
+                return np.zeros((0, 0, int(raw_shape[c_idx])), dtype=z_arr.dtype)
             return np.zeros((0, 0), dtype=z_arr.dtype)
 
-        index: list[Any] = [0] * prefix_dims + [slice(None)] * len(tail_shape)
-        index[prefix_dims + y_rel] = slice(y0, y1)
-        index[prefix_dims + x_rel] = slice(x0, x1)
+        sliced_layout = self._build_zarr_spatial_index(
+            raw_shape,
+            axes,
+            y_slice=slice(y0, y1),
+            x_slice=slice(x0, x1),
+            page_index=page_index,
+        )
+        if sliced_layout is None:
+            return None
+        idx_tuple = sliced_layout[0]
         try:
-            chunk = np.asarray(z_arr[tuple(index)])
-        except Exception as exc:
             with self._cache_lock:
-                self._zarr_failed_levels.add(level)
+                if self._closed:
+                    raise RuntimeError("TiffFileBackend is closed")
+                chunk = np.asarray(z_arr[idx_tuple])
+        except Exception as exc:
+            if self._closed and isinstance(exc, RuntimeError):
+                raise
+            self._invalidate_zarr_level(int(level))
             logger.debug(
                 "Large TIFF zarr chunk read failed path=%s level=%d reason=%s",
                 str(self.path),
@@ -457,7 +719,7 @@ class TiffFileBackend(LargeImageBackend):
                 str(exc),
             )
             return None
-        return _normalize_tiff_array_axes(chunk, tail_axes)
+        return _normalize_tiff_array_axes(chunk, out_axes)
 
     def _read_region_via_tiles(
         self, x: int, y: int, w: int, h: int, level: int = 0
@@ -639,52 +901,50 @@ class TiffFileBackend(LargeImageBackend):
             )
             return None
 
-    def _thumbnail_array_via_zarr(self, level: int, max_size: int) -> np.ndarray | None:
+    def _thumbnail_array_via_zarr(
+        self, level: int, max_size: int, *, page_index: int = 0
+    ) -> np.ndarray | None:
         entry = self._zarr_level_entry(level=level)
         if entry is None:
             return None
         z_arr, axes = entry
         raw_shape = tuple(int(v) for v in getattr(z_arr, "shape", ()) or ())
-        if len(raw_shape) < 2:
+        layout = self._build_zarr_spatial_index(
+            raw_shape,
+            axes,
+            y_slice=slice(None),
+            x_slice=slice(None),
+            page_index=page_index,
+        )
+        if layout is None:
             return None
-        prefix_dims = max(0, len(raw_shape) - 3)
-        tail_shape = raw_shape[prefix_dims:]
-        raw_axes = str(axes or "").upper()
-        tail_axes = raw_axes[-len(tail_shape) :] if raw_axes else ""
-
-        if (
-            tail_axes
-            and len(tail_axes) == len(tail_shape)
-            and "Y" in tail_axes
-            and "X" in tail_axes
-        ):
-            y_rel = tail_axes.index("Y")
-            x_rel = tail_axes.index("X")
-        elif (
-            len(tail_shape) == 3
-            and tail_shape[0] in (3, 4)
-            and tail_shape[-1] not in (3, 4)
-            and (not tail_axes or tail_axes[:1] in {"S", "C"})
-        ):
-            y_rel, x_rel = 1, 2
-        elif len(tail_shape) == 3 and tail_shape[-1] in (3, 4):
-            y_rel, x_rel = 0, 1
-        elif len(tail_shape) >= 2:
-            y_rel, x_rel = len(tail_shape) - 2, len(tail_shape) - 1
-        else:
+        _dummy, out_axes, y_idx, x_idx, _c_idx = layout
+        img_h = int(raw_shape[y_idx])
+        img_w = int(raw_shape[x_idx])
+        target_max = max(1, int(max_size))
+        step = (
+            max(1, max(img_h, img_w) // (target_max * 2))
+            if max(img_h, img_w) >= target_max * 2
+            else 1
+        )
+        sliced_layout = self._build_zarr_spatial_index(
+            raw_shape,
+            axes,
+            y_slice=slice(None, None, step),
+            x_slice=slice(None, None, step),
+            page_index=page_index,
+        )
+        if sliced_layout is None:
             return None
-
-        img_h = int(tail_shape[y_rel])
-        img_w = int(tail_shape[x_rel])
-        step = max(1, int(np.ceil(max(img_h, img_w) / float(max(1, int(max_size))))))
-        index: list[Any] = [0] * prefix_dims + [slice(None)] * len(tail_shape)
-        index[prefix_dims + y_rel] = slice(None, None, step)
-        index[prefix_dims + x_rel] = slice(None, None, step)
         try:
-            sub = np.asarray(z_arr[tuple(index)])
-        except Exception as exc:
             with self._cache_lock:
-                self._zarr_failed_levels.add(level)
+                if self._closed:
+                    raise RuntimeError("TiffFileBackend is closed")
+                sub = np.asarray(z_arr[sliced_layout[0]])
+        except Exception as exc:
+            if self._closed and isinstance(exc, RuntimeError):
+                raise
+            self._invalidate_zarr_level(int(level))
             logger.debug(
                 "Large TIFF zarr thumbnail read failed path=%s level=%d reason=%s",
                 str(self.path),
@@ -692,7 +952,7 @@ class TiffFileBackend(LargeImageBackend):
                 str(exc),
             )
             return None
-        return _normalize_tiff_array_axes(sub, tail_axes)
+        return _normalize_tiff_array_axes(sub, out_axes)
 
     def _cache_decoded_level_locked(self, level: int, image: np.ndarray) -> None:
         img_bytes = int(getattr(image, "nbytes", 0))
@@ -710,39 +970,49 @@ class TiffFileBackend(LargeImageBackend):
         ):
             self._level_array_cache.popitem(last=False)
 
-    def _decoded_level_array(self, level: int = 0) -> np.ndarray:
+    def _decoded_level_array(
+        self, level: int = 0, *, page_index: int = 0
+    ) -> np.ndarray:
+        lvl = int(level)
+        if lvl < 0:
+            raise IndexError(f"Invalid TIFF pyramid level: {level}")
+        use_page_key = self.get_page_count() > 1
         with self._cache_lock:
-            cached = self._level_array_cache.get(level)
-            if cached is not None:
-                self._level_array_cache.move_to_end(level)
-                return cached
+            if not use_page_key:
+                cached = self._level_array_cache.get(lvl)
+                if cached is not None:
+                    self._level_array_cache.move_to_end(lvl)
+                    return cached
         import tifffile
 
         path = self._require_path()
         with tifffile.TiffFile(path) as tif:
             series = tif.series[0]
             try:
-                image = self._select_series_array(series, level=level)
+                image = self._select_series_array(
+                    series, level=lvl, page_index=page_index
+                )
             except Exception as exc:
-                if int(level) == 0 and _is_missing_codec_error(exc):
-                    image = self._page_array_with_pillow(0)
+                if lvl == 0 and _is_missing_codec_error(exc):
+                    image = self._page_array_with_pillow(page_index)
                 else:
                     raise
         logger.info(
             "Large TIFF tifffile decoded level path=%s level=%d shape=%s",
             str(path),
-            int(level),
+            lvl,
             "x".join(str(int(v)) for v in image.shape[:2][::-1])
             if getattr(image, "shape", None) is not None and len(image.shape) >= 2
             else "unknown",
         )
-        with self._cache_lock:
-            existing = self._level_array_cache.get(level)
-            if existing is not None:
-                self._level_array_cache.move_to_end(level)
-                return existing
-            self._cache_decoded_level_locked(level, image)
-            return image
+        if not use_page_key:
+            with self._cache_lock:
+                existing = self._level_array_cache.get(lvl)
+                if existing is not None:
+                    self._level_array_cache.move_to_end(lvl)
+                    return existing
+                self._cache_decoded_level_locked(lvl, image)
+        return image
 
     def probe(self, path: str | Path | None = None) -> Optional[LargeImageMetadata]:
         import tifffile
@@ -750,8 +1020,12 @@ class TiffFileBackend(LargeImageBackend):
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             return None
-        if path is None and self._metadata_cache is not None:
-            return self._metadata_cache
+        if path is None:
+            with self._cache_lock:
+                if self._closed:
+                    raise RuntimeError("TiffFileBackend is closed")
+                if self._metadata_cache is not None:
+                    return self._metadata_cache
         with tifffile.TiffFile(resolved) as tif:
             series = tif.series[0] if tif.series else None
             axes = str(getattr(series, "axes", "") or "")
@@ -800,19 +1074,20 @@ class TiffFileBackend(LargeImageBackend):
                 physical_pixel_unit=unit,
             )
             if path is None:
-                self._metadata_cache = metadata
+                with self._cache_lock:
+                    if not self._closed:
+                        self._metadata_cache = metadata
             return metadata
 
     @staticmethod
-    def _select_series_array(series: Any, level: int = 0) -> np.ndarray:
-        target = series
-        levels = list(getattr(series, "levels", []) or [])
-        if levels:
-            if level < 0 or level >= len(levels):
-                raise IndexError(f"Invalid TIFF pyramid level: {level}")
-            target = levels[level]
+    def _select_series_array(
+        series: Any, level: int = 0, *, page_index: int = 0
+    ) -> np.ndarray:
+        target = TiffFileBackend._series_level(series, level=int(level))
         return _normalize_tiff_array_axes(
-            target.asarray(), str(getattr(target, "axes", "") or "")
+            target.asarray(),
+            str(getattr(target, "axes", "") or ""),
+            page_index=page_index,
         )
 
     def get_level_count(self) -> int:
@@ -861,80 +1136,136 @@ class TiffFileBackend(LargeImageBackend):
         return size
 
     def get_level_shape(self, level: int) -> tuple[int, int]:
+        lvl = int(level)
+        if lvl < 0 or lvl >= self.get_level_count():
+            raise IndexError(f"Invalid TIFF pyramid level: {level}")
         if self._page_stack_enabled():
-            if int(level) != 0:
-                raise IndexError(f"Invalid TIFF pyramid level: {level}")
             return self._page_shape(self.get_current_page())
         import tifffile
 
         with self._cache_lock:
-            cached = self._level_shapes_cache.get(level)
+            cached = self._level_shapes_cache.get(lvl)
         if cached is not None:
             return cached
         path = self._require_path()
         with tifffile.TiffFile(path) as tif:
-            size = self._normalized_level_shape(tif.series[0], level=level)
+            size = self._normalized_level_shape(tif.series[0], level=lvl)
         with self._cache_lock:
-            self._level_shapes_cache[level] = size
+            self._level_shapes_cache[lvl] = size
         return size
 
     def read_region(self, x: int, y: int, w: int, h: int, level: int = 0):
+        lvl = int(level)
+        if lvl < 0 or lvl >= self.get_level_count():
+            raise IndexError(f"Invalid TIFF pyramid level: {level}")
+        page_index = self.get_current_page()
         if self._page_stack_enabled():
-            image = self._page_array(self.get_current_page())
+            image = self._page_array(page_index)
         else:
-            image = self._memmap_level_array(level=level)
+            image = (
+                self._memmap_level_array(level=lvl)
+                if page_index == 0
+                else self._memmap_level_array(level=lvl, page_index=page_index)
+            )
             if image is None:
-                zarr_region = self._read_region_via_zarr(x, y, w, h, level=level)
+                zarr_region = self._read_region_via_zarr(
+                    x, y, w, h, level=lvl, page_index=page_index
+                )
                 if zarr_region is not None:
                     return zarr_region
-                tiled_region = self._read_region_via_tiles(x, y, w, h, level=level)
-                if tiled_region is not None:
-                    return tiled_region
-                image = self._decoded_level_array(level=level)
-        x0 = max(0, int(x))
-        y0 = max(0, int(y))
-        x1 = min(int(x + w), image.shape[1])
-        y1 = min(int(y + h), image.shape[0])
-        if x1 <= x0 or y1 <= y0:
-            if image.ndim == 3:
-                return np.zeros((0, 0, image.shape[2]), dtype=image.dtype)
-            return np.zeros((0, 0), dtype=image.dtype)
-        return image[y0:y1, x0:x1]
+                if self.get_page_count() <= 1:
+                    tiled_region = self._read_region_via_tiles(x, y, w, h, level=lvl)
+                    if tiled_region is not None:
+                        return tiled_region
+                image = (
+                    self._decoded_level_array(level=lvl)
+                    if page_index == 0
+                    else self._decoded_level_array(level=lvl, page_index=page_index)
+                )
+        with self._cache_lock:
+            if self._closed:
+                raise RuntimeError("TiffFileBackend is closed")
+            x0 = max(0, int(x))
+            y0 = max(0, int(y))
+            x1 = min(int(x + w), int(image.shape[1]))
+            y1 = min(int(y + h), int(image.shape[0]))
+            if x1 <= x0 or y1 <= y0:
+                if image.ndim == 3:
+                    return np.zeros((0, 0, int(image.shape[2])), dtype=image.dtype)
+                return np.zeros((0, 0), dtype=image.dtype)
+            return np.array(image[y0:y1, x0:x1], copy=True)
+
+    def _select_thumbnail_level(self, target_max: int) -> int:
+        level_count = self.get_level_count()
+        if level_count <= 1:
+            return 0
+        for lvl in range(level_count - 1, -1, -1):
+            try:
+                w, h = self.get_level_shape(lvl)
+            except Exception:
+                continue
+            if max(w, h) >= target_max:
+                return lvl
+        return level_count - 1
 
     def get_thumbnail(self, max_size: int = 2048):
         self._require_path()
+        target_max = max(1, int(max_size))
+        page_index = self.get_current_page()
         if self._page_stack_enabled():
-            image = self._page_array(self.get_current_page())
+            image = self._page_array(page_index)
         else:
-            level_count = self.get_level_count()
-            level = max(0, level_count - 1)
-            image = self._memmap_level_array(level=level)
+            level = self._select_thumbnail_level(target_max)
+            image = (
+                self._memmap_level_array(level=level)
+                if page_index == 0
+                else self._memmap_level_array(level=level, page_index=page_index)
+            )
             if image is None:
-                image = self._thumbnail_array_via_zarr(level=level, max_size=max_size)
+                image = self._thumbnail_array_via_zarr(
+                    level=level, max_size=target_max, page_index=page_index
+                )
             if image is None:
-                image = self._decoded_level_array(level=level)
-        height, width = image.shape[:2]
-        if max(height, width) > max_size:
-            step = max(1, int(np.ceil(max(height, width) / float(max_size))))
-            image = image[::step, ::step]
-        image_arr = np.asarray(image)
-        if image_arr.ndim == 3 and image_arr.shape[2] == 1:
-            image_arr = image_arr[:, :, 0]
+                image = (
+                    self._decoded_level_array(level=level)
+                    if page_index == 0
+                    else self._decoded_level_array(level=level, page_index=page_index)
+                )
+        with self._cache_lock:
+            if self._closed:
+                raise RuntimeError("TiffFileBackend is closed")
+            height, width = int(image.shape[0]), int(image.shape[1])
+            if max(height, width) >= target_max * 2:
+                step = max(1, max(height, width) // (target_max * 2))
+                image_arr = np.array(image[::step, ::step], copy=True)
+            else:
+                image_arr = np.array(image, copy=True)
+        if image_arr.ndim == 3:
+            if image_arr.shape[2] == 1:
+                image_arr = image_arr[:, :, 0]
+            elif image_arr.shape[2] == 2:
+                image_arr = image_arr[:, :, 0]
+            elif image_arr.shape[2] > 4:
+                image_arr = image_arr[:, :, :3]
         if image_arr.dtype != np.uint8:
             image_arr = normalize_array_to_uint8(image_arr)
         pil_image = Image.fromarray(image_arr)
         if pil_image.mode not in {"L", "RGB", "RGBA"}:
             pil_image = pil_image.convert("RGBA")
-        pil_image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+        pil_image.thumbnail((target_max, target_max), Image.Resampling.LANCZOS)
         return np.asarray(pil_image)
 
     def load(self, path: str | Path | None = None) -> LargeImageLoadResult:
-        resolved = Path(path) if path is not None else self.path
-        if resolved is None:
-            raise ValueError("Backend is not opened")
-        if self.path is None:
-            self.path = resolved
-        metadata = self.probe(resolved)
+        if path is not None:
+            with TiffFileBackend(path) as tmp:
+                metadata = tmp.probe()
+                thumbnail = tmp.get_thumbnail()
+            return LargeImageLoadResult(
+                qimage=array_to_qimage(thumbnail),
+                metadata=metadata,
+            )
+        self._require_path()
+        metadata = self.probe()
         thumbnail = self.get_thumbnail()
         return LargeImageLoadResult(
             qimage=array_to_qimage(thumbnail),
@@ -977,6 +1308,7 @@ class TiffFileBackend(LargeImageBackend):
 
     def close(self) -> None:
         with self._cache_lock:
+            self._closed = True
             cached_arrays: list[Any] = [
                 *self._page_array_cache.values(),
                 *self._level_array_cache.values(),
@@ -994,8 +1326,10 @@ class TiffFileBackend(LargeImageBackend):
             self._level_zarr_cache.clear()
             self._zarr_failed_levels.clear()
             self._tile_read_failed_levels.clear()
+            self._memmap_failure_logged_levels.clear()
             self._level_shapes_cache.clear()
             self._page_shapes_cache.clear()
+            self._metadata_cache = None
             del cached_arrays
         for store in zarr_stores:
             close_fn = getattr(store, "close", None)

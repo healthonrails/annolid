@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import replace
+import logging
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 from .svg_import import ImportedVectorDocument, import_svg_document, import_svg_string
 
+logger = logging.getLogger(__name__)
 
 _GENERIC_LABEL_PREFIXES = ("path", "shape", "layer")
-_PDF_LIKE_CACHE: dict[
+_MAX_PDF_LIKE_CACHE_ENTRIES = 8
+_MAX_EXPORTED_SVG_BYTES = 50 * 1024 * 1024
+_PDF_LIKE_CACHE_LOCK = threading.Lock()
+_PDF_LIKE_CACHE: OrderedDict[
     str,
     tuple[
         tuple[int, int],
@@ -19,7 +26,62 @@ _PDF_LIKE_CACHE: dict[
         tuple[float, float, float, float] | None,
         tuple[float, float, float, float] | None,
     ],
-] = {}
+] = OrderedDict()
+_PDF_META_CACHE: OrderedDict[
+    str,
+    tuple[
+        tuple[int, int],
+        tuple[float, float, float, float] | None,
+        tuple[float, float, float, float] | None,
+        list[dict[str, object]],
+    ],
+] = OrderedDict()
+
+
+def _pdf_cache_key(path: Path) -> str:
+    try:
+        return str(path.expanduser().resolve())
+    except OSError:
+        return str(path.expanduser())
+
+
+def _pdf_cache_get(path: Path):
+    signature = _path_signature(path)
+    if signature is None:
+        return None
+    cache_key = _pdf_cache_key(path)
+    raw_key = str(path.expanduser())
+    with _PDF_LIKE_CACHE_LOCK:
+        for key in (cache_key, raw_key):
+            cached = _PDF_LIKE_CACHE.get(key)
+            if cached is not None and cached[0] == signature:
+                _PDF_LIKE_CACHE.move_to_end(key)
+                if len(cached) == 4:
+                    return (cached[0], cached[1], cached[2], cached[3], None)
+                return cached
+    return None
+
+
+def _pdf_cache_put(
+    path: Path,
+    signature: tuple[int, int],
+    svg_text: str,
+    text_items: list[dict[str, object]],
+    page_box: tuple[float, float, float, float] | None,
+    art_box: tuple[float, float, float, float] | None,
+) -> None:
+    cache_key = _pdf_cache_key(path)
+    with _PDF_LIKE_CACHE_LOCK:
+        _PDF_LIKE_CACHE[cache_key] = (
+            signature,
+            svg_text,
+            list(text_items),
+            page_box,
+            art_box,
+        )
+        _PDF_LIKE_CACHE.move_to_end(cache_key)
+        while len(_PDF_LIKE_CACHE) > _MAX_PDF_LIKE_CACHE_ENTRIES:
+            _PDF_LIKE_CACHE.popitem(last=False)
 
 
 def _load_fitz():
@@ -77,62 +139,82 @@ def _distance_to_bounds(
     return float((dx * dx + dy * dy) ** 0.5)
 
 
-def _extract_pdf_text_labels(path: Path) -> list[dict[str, object]]:
+def _extract_pdf_metadata_single_open(
+    path: Path,
+) -> tuple[
+    tuple[float, float, float, float] | None,
+    tuple[float, float, float, float] | None,
+    list[dict[str, object]],
+]:
+    cached = _pdf_cache_get(path)
+    if cached is not None:
+        return cached[3], cached[4], list(cached[2])
+
     signature = _path_signature(path)
-    cache_key = str(path.expanduser())
+    cache_key = _pdf_cache_key(path)
     if signature is not None:
-        cached = _PDF_LIKE_CACHE.get(cache_key)
-        if cached is not None and cached[0] == signature:
-            return list(cached[2])
+        with _PDF_LIKE_CACHE_LOCK:
+            meta_cached = _PDF_META_CACHE.get(cache_key)
+            if meta_cached is not None and meta_cached[0] == signature:
+                _PDF_META_CACHE.move_to_end(cache_key)
+                return meta_cached[1], meta_cached[2], list(meta_cached[3])
 
     fitz = _load_fitz()
     if fitz is None:
-        return []
+        return None, None, []
 
     try:
         document = fitz.open(path)
     except Exception:
-        return []
+        logger.debug(
+            "Failed opening PDF-like document for metadata: %s", path, exc_info=True
+        )
+        return None, None, []
     try:
         if document.page_count < 1:
-            return []
+            return None, None, []
         page = document.load_page(0)
-        return _extract_pdf_text_labels_from_page(page)
+        bound_fn = getattr(page, "bound", None)
+        rect = getattr(page, "rect", None) or (
+            bound_fn() if callable(bound_fn) else None
+        )
+        page_box = (
+            (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+            if rect is not None
+            else None
+        )
+        art_box = _extract_pdf_art_box_from_page(page)
+        text_items = _extract_pdf_text_labels_from_page(page)
+        if signature is not None:
+            with _PDF_LIKE_CACHE_LOCK:
+                _PDF_META_CACHE[cache_key] = (
+                    signature,
+                    page_box,
+                    art_box,
+                    list(text_items),
+                )
+                _PDF_META_CACHE.move_to_end(cache_key)
+                while len(_PDF_META_CACHE) > _MAX_PDF_LIKE_CACHE_ENTRIES:
+                    _PDF_META_CACHE.popitem(last=False)
+        return page_box, art_box, text_items
     finally:
         document.close()
+
+
+def _extract_pdf_text_labels(path: Path) -> list[dict[str, object]]:
+    cached = _pdf_cache_get(path)
+    if cached is not None:
+        return list(cached[2])
+    _page_box, _art_box, text_items = _extract_pdf_metadata_single_open(path)
+    return text_items
 
 
 def _extract_pdf_page_box(path: Path) -> tuple[float, float, float, float] | None:
-    signature = _path_signature(path)
-    cache_key = str(path.expanduser())
-    if signature is not None:
-        cached = _PDF_LIKE_CACHE.get(cache_key)
-        if cached is not None and cached[0] == signature:
-            return cached[3]
-
-    fitz = _load_fitz()
-    if fitz is None:
-        return None
-
-    try:
-        document = fitz.open(path)
-    except Exception:
-        return None
-    try:
-        if document.page_count < 1:
-            return None
-        page = document.load_page(0)
-        rect = getattr(page, "rect", None) or page.bound()
-        if rect is None:
-            return None
-        return (
-            float(rect.x0),
-            float(rect.y0),
-            float(rect.x1),
-            float(rect.y1),
-        )
-    finally:
-        document.close()
+    cached = _pdf_cache_get(path)
+    if cached is not None:
+        return cached[3]
+    page_box, _art_box, _text_items = _extract_pdf_metadata_single_open(path)
+    return page_box
 
 
 def _extract_pdf_art_box_from_page(
@@ -150,28 +232,11 @@ def _extract_pdf_art_box_from_page(
 
 
 def _extract_pdf_art_box(path: Path) -> tuple[float, float, float, float] | None:
-    signature = _path_signature(path)
-    cache_key = str(path.expanduser())
-    if signature is not None:
-        cached = _PDF_LIKE_CACHE.get(cache_key)
-        if cached is not None and cached[0] == signature:
-            return cached[4]
-
-    fitz = _load_fitz()
-    if fitz is None:
-        return None
-
-    try:
-        document = fitz.open(path)
-    except Exception:
-        return None
-    try:
-        if document.page_count < 1:
-            return None
-        page = document.load_page(0)
-        return _extract_pdf_art_box_from_page(page)
-    finally:
-        document.close()
+    cached = _pdf_cache_get(path)
+    if cached is not None:
+        return cached[4]
+    _page_box, art_box, _text_items = _extract_pdf_metadata_single_open(path)
+    return art_box
 
 
 def _path_signature(path: Path) -> tuple[int, int] | None:
@@ -278,13 +343,7 @@ def _pdf_like_to_svg_and_labels_with_pymupdf(
         art_box = _extract_pdf_art_box_from_page(page)
         signature = _path_signature(path)
         if signature is not None:
-            _PDF_LIKE_CACHE[str(path.expanduser())] = (
-                signature,
-                svg_text,
-                list(text_items),
-                page_box,
-                art_box,
-            )
+            _pdf_cache_put(path, signature, svg_text, text_items, page_box, art_box)
         return svg_text, text_items, page_box
     finally:
         document.close()
@@ -297,12 +356,19 @@ def _assign_text_labels_to_shapes(
     if not text_items or not vector_document.shapes:
         return vector_document
     shapes = list(vector_document.shapes)
-    candidate_indices = [
-        index
-        for index, shape in enumerate(shapes)
-        if shape.kind != "text" and shape.points
-    ]
-    if not candidate_indices:
+    candidate_meta: list[
+        tuple[int, object, tuple[float, float, float, float], float, float, float]
+    ] = []
+    for index, shape in enumerate(shapes):
+        if shape.kind == "text" or not shape.points:
+            continue
+        bounds = _shape_bounds(shape.points)
+        if bounds is None:
+            continue
+        width = max(1.0, bounds[2] - bounds[0])
+        height = max(1.0, bounds[3] - bounds[1])
+        candidate_meta.append((index, shape, bounds, width, height, width * height))
+    if not candidate_meta:
         return vector_document
     document_area = None
     if vector_document.view_box and len(vector_document.view_box) == 4:
@@ -323,16 +389,13 @@ def _assign_text_labels_to_shapes(
         cx, cy = float(center[0]), float(center[1])
         containing: list[tuple[float, int]] = []
         nearby: list[tuple[float, int]] = []
-        for index in candidate_indices:
-            shape = shapes[index]
-            bounds = _shape_bounds(shape.points)
-            if bounds is None:
-                continue
-            width = max(1.0, bounds[2] - bounds[0])
-            height = max(1.0, bounds[3] - bounds[1])
-            area = width * height
-            if shape.kind == "polygon" and _polygon_contains_point(
-                shape.points, cx, cy
+        for index, shape, bounds, width, height, area in candidate_meta:
+            min_x, min_y, max_x, max_y = bounds
+            if (
+                shape.kind == "polygon"
+                and min_x <= cx <= max_x
+                and min_y <= cy <= max_y
+                and _polygon_contains_point(shape.points, cx, cy)
             ):
                 containing.append((area, index))
                 continue
@@ -394,11 +457,12 @@ def _pdf_to_svg_text_with_inkscape(path: Path) -> str:
     inkscape = shutil.which("inkscape")
     if not inkscape:
         raise RuntimeError("Inkscape is not available")
+    resolved_src = path.expanduser().resolve()
     with tempfile.TemporaryDirectory(prefix="annolid_vector_") as tmpdir:
-        output_path = Path(tmpdir) / f"{path.stem}.svg"
+        output_path = Path(tmpdir) / "export.svg"
         command = [
             inkscape,
-            str(path),
+            str(resolved_src),
             "--export-type=svg",
             f"--export-filename={output_path}",
         ]
@@ -413,6 +477,10 @@ def _pdf_to_svg_text_with_inkscape(path: Path) -> str:
             stderr = (completed.stderr or completed.stdout or "").strip()
             raise RuntimeError(
                 stderr or f"Failed to convert vector document with Inkscape: {path}"
+            )
+        if output_path.stat().st_size > _MAX_EXPORTED_SVG_BYTES:
+            raise ValueError(
+                f"Converted SVG exceeds {_MAX_EXPORTED_SVG_BYTES} byte safety limit: {path}"
             )
         return output_path.read_text(encoding="utf-8")
 
@@ -452,9 +520,6 @@ def import_vector_document(path: str | Path) -> ImportedVectorDocument:
             page_box=list(page_box) if page_box is not None else None,
             art_box=list(art_box) if art_box is not None else None,
         )
-        try:
-            text_items = _extract_pdf_text_labels(resolved)
-        except Exception:
-            text_items = []
+        text_items = _extract_pdf_text_labels(resolved)
         return _assign_text_labels_to_shapes(document, text_items)
     raise ValueError(f"Unsupported vector import format: {resolved.suffix}")

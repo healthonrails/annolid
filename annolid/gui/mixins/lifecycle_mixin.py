@@ -238,6 +238,54 @@ class LifecycleMixin:
                     "Failed cancelling large-image optimization during cleanup: %s",
                     exc,
                 )
+        large_view = getattr(self, "large_image_view", None)
+        if large_view is not None:
+            shutdown_fn = getattr(large_view, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    shutdown_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed shutting down large_image_view during cleanup: %s",
+                        exc,
+                    )
+            overlay_backends = []
+            label_backend_fn = getattr(large_view, "label_layer_backend", None)
+            if callable(label_backend_fn):
+                try:
+                    lbl_b = label_backend_fn()
+                    if lbl_b is not None:
+                        overlay_backends.append(lbl_b)
+                except Exception as exc:
+                    logger.debug(
+                        "Failed reading label layer backend on cleanup: %s", exc
+                    )
+            for runtime in list(
+                (getattr(large_view, "_raster_overlay_layers", None) or {}).values()
+            ):
+                ov_b = getattr(runtime, "backend", None)
+                if ov_b is not None:
+                    overlay_backends.append(ov_b)
+            for ov_b in overlay_backends:
+                close_fn = getattr(ov_b, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed closing overlay backend during cleanup: %s", exc
+                        )
+        large_backend = getattr(self, "large_image_backend", None)
+        if large_backend is not None:
+            self.large_image_backend = None
+            close_fn = getattr(large_backend, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed closing large_image_backend during cleanup: %s", exc
+                    )
         cancel_agent = getattr(self, "_cancel_agent_analysis", None)
         if callable(cancel_agent):
             try:

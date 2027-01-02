@@ -5,6 +5,7 @@ from annolid.io.large_image import (
     DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES,
     TIFF_SUFFIXES,
     LargeImageBackend,
+    LargeImageBackendCapabilities,
     LargeImageCacheEntry,
     LargeImageLoadResult,
     LargeImageMetadata,
@@ -30,6 +31,7 @@ from annolid.io.large_image import (
     remove_large_image_cache_file,
     resolve_fresh_optimized_large_image_path,
     sniff_large_image,
+    sweep_stale_large_image_temp_files,
 )
 
 __all__ = [
@@ -37,6 +39,7 @@ __all__ = [
     "DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES",
     "TIFF_SUFFIXES",
     "LargeImageBackend",
+    "LargeImageBackendCapabilities",
     "LargeImageCacheEntry",
     "LargeImageLoadResult",
     "LargeImageMetadata",
@@ -62,4 +65,5 @@ __all__ = [
     "remove_large_image_cache_file",
     "resolve_fresh_optimized_large_image_path",
     "sniff_large_image",
+    "sweep_stale_large_image_temp_files",
 ]

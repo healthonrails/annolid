@@ -165,7 +165,10 @@ class SharedPolygonEditMixin:
                 self._refresh_shared_topology_registry()
         if result is None:
             return False
-        removed_shapes = [candidate for candidate, _ in result.get("removed", [])]
+        removed_entries = result.get("removed") or []
+        if not removed_entries:
+            return False
+        removed_shapes = [candidate for candidate, _ in removed_entries]
         self._shared_mark_polygon_shapes_manual(removed_shapes)
         return True
 
@@ -185,7 +188,6 @@ class SharedPolygonEditMixin:
 
     def _shared_finalize_topology_edit(self):
         """Rebuild and resync shared topology after a committed edit."""
-        rebuild_polygon_topology(self._shared_polygon_shapes())
         return self._refresh_shared_topology_registry()
 
     def _shared_adjoining_seed_for_shape(self, shape, edge_index=None):

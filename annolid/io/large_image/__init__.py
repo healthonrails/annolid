@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from .base import LargeImageBackend, LargeImageLoadResult, LargeImageMetadata
+from .base import (
+    LargeImageBackend,
+    LargeImageBackendCapabilities,
+    LargeImageLoadResult,
+    LargeImageMetadata,
+)
 from .cache import (
     DEFAULT_LARGE_IMAGE_CACHE_MAX_ENTRIES,
     DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES,
@@ -39,6 +44,7 @@ __all__ = [
     "DEFAULT_LARGE_IMAGE_CACHE_MAX_ENTRIES",
     "DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES",
     "LargeImageBackend",
+    "LargeImageBackendCapabilities",
     "LargeImageCacheEntry",
     "LargeImageLoadResult",
     "LargeImageMetadata",

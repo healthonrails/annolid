@@ -196,6 +196,10 @@ class WindowLifecycleMixin:
                 except (AttributeError, RuntimeError) as exc:
                     logger.debug("Failed scheduling deletion for %s: %s", attr, exc)
                 setattr(self, attr, None)
+        self._seekbar_owner = None
+        self._play_button_owner = None
+        self._large_image_page_count = 0
+        self._large_image_seekbar_drag_active = False
         self.behavior_controller.attach_slider(None)
         self.behavior_controller.attach_annotation_store(None)
 

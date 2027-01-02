@@ -36,6 +36,34 @@ _CURSOR_MOVE = QtCore.Qt.ClosedHandCursor
 class TiledRasterOverlayMixin:
     """Raster image overlays, label image overlays, and interactive alignment handles."""
 
+    def _rebuild_label_scheduler(self, *, reuse_cache: bool = False) -> None:
+        try:
+            self._label_tile_scheduler.shutdown()
+        except Exception as exc:
+            logger.debug("Failed shutting down label tile scheduler: %s", exc)
+        bound_backend = self._label_backend
+        bound_opacity = float(self._label_overlay_opacity)
+        bound_selected = self._selected_label_value
+        if reuse_cache and getattr(self, "_label_tile_cache", None) is not None:
+            self._label_tile_cache.clear()
+        else:
+            self._label_tile_cache = TileCache()
+        self._label_tile_scheduler = TileRequestScheduler(
+            cache_get=self._label_tile_cache.get,
+            cache_put=self._label_tile_cache.put,
+            load_tile=lambda key,
+            _backend=bound_backend,
+            _opacity=bound_opacity,
+            _selected=bound_selected: self._load_label_tile(
+                key,
+                backend=_backend,
+                opacity=_opacity,
+                selected_label=_selected,
+                use_snapshot=True,
+            ),
+            async_load=True,
+        )
+
     def set_label_layer(
         self,
         backend: LargeImageBackend,
@@ -48,65 +76,53 @@ class TiledRasterOverlayMixin:
         page_index: int | None = None,
         transform: dict | None = None,
     ) -> None:
-        try:
-            self._label_tile_scheduler.shutdown()
-        except Exception as exc:
-            logger.debug(
-                "Failed shutting down label tile scheduler during set_label_layer: %s",
-                exc,
-            )
         self._label_backend = backend
-        self._label_overlay_opacity = max(0.0, min(1.0, float(opacity)))
+        raw_opacity = float(opacity) if math.isfinite(float(opacity)) else 0.45
+        self._label_overlay_opacity = max(0.0, min(1.0, raw_opacity))
         self._label_mapping = dict(mapping or {})
         self._label_source_path = str(source_path or "")
         self._label_mapping_path = str(mapping_path or "")
         self._label_overlay_visible = bool(visible)
-        self._label_page_index = int(page_index or 0)
+        self._label_page_index = max(0, int(page_index or 0))
         if isinstance(transform, dict):
             self._label_transform = {
                 "tx": opt_float(transform, "tx", 0.0),
                 "ty": opt_float(transform, "ty", 0.0),
                 "sx": max(1e-6, opt_float(transform, "sx", 1.0)),
                 "sy": max(1e-6, opt_float(transform, "sy", 1.0)),
+                "rotation_deg": opt_float(transform, "rotation_deg", 0.0),
             }
         else:
-            self._label_transform = {"tx": 0.0, "ty": 0.0, "sx": 1.0, "sy": 1.0}
-        self._label_tile_cache = TileCache()
-        self._label_tile_scheduler = TileRequestScheduler(
-            cache_get=self._label_tile_cache.get,
-            cache_put=self._label_tile_cache.put,
-            load_tile=self._load_label_tile,
-            async_load=True,
-        )
+            self._label_transform = {
+                "tx": 0.0,
+                "ty": 0.0,
+                "sx": 1.0,
+                "sy": 1.0,
+                "rotation_deg": 0.0,
+            }
+        self._rebuild_label_scheduler()
         self._clear_label_value_cache()
         self._clear_label_tile_items()
-        self._refresh_visible_tiles_now()
+        self._refresh_visible_label_tiles()
         self._notify_host_large_image_document_changed()
 
     def clear_label_layer(self) -> None:
-        try:
-            self._label_tile_scheduler.shutdown()
-        except Exception as exc:
-            logger.debug(
-                "Failed shutting down label tile scheduler during clear_label_layer: %s",
-                exc,
-            )
         self._label_backend = None
-        self._label_tile_cache = TileCache()
-        self._label_tile_scheduler = TileRequestScheduler(
-            cache_get=self._label_tile_cache.get,
-            cache_put=self._label_tile_cache.put,
-            load_tile=self._load_label_tile,
-            async_load=True,
-        )
-        self._clear_label_value_cache()
         self._label_mapping = {}
         self._label_overlay_visible = True
         self._selected_label_value = None
         self._label_source_path = None
         self._label_mapping_path = None
         self._label_page_index = 0
-        self._label_transform = {"tx": 0.0, "ty": 0.0, "sx": 1.0, "sy": 1.0}
+        self._label_transform = {
+            "tx": 0.0,
+            "ty": 0.0,
+            "sx": 1.0,
+            "sy": 1.0,
+            "rotation_deg": 0.0,
+        }
+        self._rebuild_label_scheduler()
+        self._clear_label_value_cache()
         self._last_hovered_label_value = None
         self._last_label_level = 0
         self._last_label_visible_tile_count = 0
@@ -125,14 +141,16 @@ class TiledRasterOverlayMixin:
         self._notify_host_large_image_document_changed()
 
     def set_label_layer_opacity(self, opacity: float) -> None:
-        normalized = max(0.0, min(1.0, float(opacity)))
+        raw = float(opacity)
+        if not math.isfinite(raw):
+            return
+        normalized = max(0.0, min(1.0, raw))
         if abs(normalized - self._label_overlay_opacity) < 1e-6:
             return
         self._label_overlay_opacity = normalized
-        self._label_tile_cache.clear()
-        self._label_tile_scheduler.reset()
+        self._rebuild_label_scheduler(reuse_cache=True)
         self._clear_label_tile_items()
-        self._refresh_visible_tiles_now()
+        self._refresh_visible_label_tiles()
         self._notify_host_large_image_document_changed()
 
     def set_label_layer_visible(self, visible: bool) -> None:
@@ -141,8 +159,9 @@ class TiledRasterOverlayMixin:
             return
         self._label_overlay_visible = visible_flag
         if not visible_flag:
+            self._label_tile_scheduler.reset()
             self._clear_label_tile_items()
-        self._refresh_visible_tiles_now()
+        self._refresh_visible_label_tiles()
         self._notify_host_large_image_document_changed()
 
     def label_layer_visible(self) -> bool:
@@ -167,6 +186,16 @@ class TiledRasterOverlayMixin:
             backend = layer.get("backend")
             if not layer_id or backend is None:
                 continue
+            existing = self._raster_overlay_layers.pop(layer_id, None)
+            if existing is not None and existing.tile_scheduler is not None:
+                try:
+                    existing.tile_scheduler.shutdown()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed shutting down replaced raster overlay scheduler %s: %s",
+                        layer_id,
+                        exc,
+                    )
             runtime = _RasterOverlayRuntime(
                 layer_id=layer_id,
                 name=str(layer.get("name") or layer_id),
@@ -175,7 +204,8 @@ class TiledRasterOverlayMixin:
                 visible=bool(layer.get("visible", True)),
                 opacity=max(0.0, min(1.0, opt_float(layer, "opacity", 1.0))),
                 z_index=opt_float(layer, "z_index", 10.0),
-                page_index=opt_int(layer, "page_index", 0),
+                page_index=max(0, opt_int(layer, "page_index", 0)),
+                page_locked=bool(layer.get("page_locked", False)),
                 tx=opt_float(layer, "tx", 0.0),
                 ty=opt_float(layer, "ty", 0.0),
                 sx=max(1e-6, opt_float(layer, "sx", 1.0)),
@@ -186,14 +216,20 @@ class TiledRasterOverlayMixin:
                 cache_get=runtime.tile_cache.get,
                 cache_put=runtime.tile_cache.put,
                 load_tile=lambda key,
-                _layer_id=layer_id: self._load_raster_overlay_tile(_layer_id, key),
+                _layer_id=layer_id,
+                _backend=backend: self._load_raster_overlay_tile(
+                    _layer_id, key, backend=_backend
+                ),
                 async_load=True,
             )
             self._raster_overlay_layers[layer_id] = runtime
-        self._refresh_visible_tiles_now()
+        self._refresh_visible_raster_overlay_tiles()
+        self._refresh_status_overlay()
         self._notify_host_large_image_document_changed()
 
     def clear_raster_overlay_layers(self, *, notify: bool = True) -> None:
+        self._end_raster_overlay_arrow_drag()
+        self._end_raster_overlay_drag()
         for runtime in list(self._raster_overlay_layers.values()):
             scheduler = runtime.tile_scheduler
             if scheduler is not None:
@@ -203,12 +239,14 @@ class TiledRasterOverlayMixin:
                     logger.debug(
                         "Failed shutting down raster overlay tile scheduler: %s", exc
                     )
+            self.invalidate_display_range(runtime.backend)
             for item in list(runtime.tile_items.values()):
                 self._scene.removeItem(item)
             runtime.tile_items.clear()
         self._raster_overlay_layers.clear()
         if notify:
-            self.refresh_visible_tiles()
+            self._refresh_visible_raster_overlay_tiles()
+            self._refresh_status_overlay()
             self._notify_host_large_image_document_changed()
 
     def set_raster_overlay_layer_visible(self, layer_id: str, visible: bool) -> bool:
@@ -220,13 +258,20 @@ class TiledRasterOverlayMixin:
             return False
         runtime.visible = visible_flag
         if not visible_flag:
+            if self._raster_overlay_drag_layer_id == runtime.layer_id:
+                self._end_raster_overlay_drag()
+            if self._raster_overlay_arrow_layer_id == runtime.layer_id:
+                self._end_raster_overlay_arrow_drag()
+            if runtime.tile_scheduler is not None:
+                runtime.tile_scheduler.reset()
             self._remove_stale_tile_items(
                 runtime.tile_items,
                 list(runtime.tile_items.keys()),
             )
             runtime.current_visible_keys = ()
             runtime.last_visible_tile_count = 0
-        self._refresh_visible_tiles_now()
+        self._refresh_visible_raster_overlay_tiles()
+        self._refresh_status_overlay()
         self._notify_host_large_image_document_changed()
         return True
 
@@ -237,6 +282,7 @@ class TiledRasterOverlayMixin:
         self._base_raster_visible = visible_flag
         self._pixmap_item.setVisible(visible_flag)
         if not visible_flag:
+            self._tile_scheduler.reset()
             self._remove_stale_tile_items(
                 self._tile_items, list(self._tile_items.keys())
             )
@@ -253,22 +299,22 @@ class TiledRasterOverlayMixin:
         runtime = self._raster_overlay_layers.get(str(layer_id or ""))
         if runtime is None:
             return False
-        normalized = max(0.0, min(1.0, float(opacity)))
+        raw = float(opacity)
+        if not math.isfinite(raw):
+            return False
+        normalized = max(0.0, min(1.0, raw))
         if abs(float(runtime.opacity) - normalized) < 1e-6:
             return False
         runtime.opacity = float(normalized)
-        self._update_existing_tile_items(
-            backend=runtime.backend,
-            item_map=runtime.tile_items,
-            z_value_for_key=lambda key, z=runtime.z_index: float(z)
-            + (float(key.level) * -0.05),
-            tx=float(runtime.tx),
-            ty=float(runtime.ty),
-            sx=float(runtime.sx),
-            sy=float(runtime.sy),
-            rotation_deg=float(runtime.rotation_deg),
-            item_opacity=runtime.opacity,
-        )
+        for item in list(runtime.tile_items.values()):
+            try:
+                item.setOpacity(runtime.opacity)
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed updating raster overlay tile opacity for %s: %s",
+                    layer_id,
+                    exc,
+                )
         self.viewport().update()
         self._notify_host_large_image_document_changed()
         return True
@@ -291,12 +337,14 @@ class TiledRasterOverlayMixin:
         if runtime is None:
             return False
         normalized = float(z_index)
+        if not math.isfinite(normalized):
+            return False
         if abs(float(runtime.z_index) - normalized) < 1e-9:
             return False
         runtime.z_index = normalized
         for key, item in list(runtime.tile_items.items()):
             try:
-                item.setZValue(float(normalized) + (float(key.level) * -0.05))
+                item.setZValue(self._raster_overlay_tile_z(normalized, key.level))
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 logger.debug(
                     "Failed updating raster overlay tile z-value for %s: %s",
@@ -323,11 +371,17 @@ class TiledRasterOverlayMixin:
             return False
         next_tx = float(runtime.tx if tx is None else tx)
         next_ty = float(runtime.ty if ty is None else ty)
-        next_sx = max(1e-6, float(runtime.sx if sx is None else sx))
-        next_sy = max(1e-6, float(runtime.sy if sy is None else sy))
+        raw_sx = float(runtime.sx if sx is None else sx)
+        raw_sy = float(runtime.sy if sy is None else sy)
         next_rotation = float(
             runtime.rotation_deg if rotation_deg is None else rotation_deg
         )
+        if not all(
+            math.isfinite(v) for v in (next_tx, next_ty, raw_sx, raw_sy, next_rotation)
+        ):
+            return False
+        next_sx = max(1e-6, raw_sx)
+        next_sy = max(1e-6, raw_sy)
         if (
             abs(float(runtime.tx) - next_tx) < 1e-9
             and abs(float(runtime.ty) - next_ty) < 1e-9
@@ -344,8 +398,9 @@ class TiledRasterOverlayMixin:
         self._update_existing_tile_items(
             backend=runtime.backend,
             item_map=runtime.tile_items,
-            z_value_for_key=lambda key, z=runtime.z_index: float(z)
-            + (float(key.level) * -0.05),
+            z_value_for_key=lambda key, z=runtime.z_index: self._raster_overlay_tile_z(
+                z, key.level
+            ),
             tx=float(runtime.tx),
             ty=float(runtime.ty),
             sx=float(runtime.sx),
@@ -362,6 +417,10 @@ class TiledRasterOverlayMixin:
         runtime = self._raster_overlay_layers.pop(str(layer_id or ""), None)
         if runtime is None:
             return False
+        if self._raster_overlay_drag_layer_id == runtime.layer_id:
+            self._end_raster_overlay_drag()
+        if self._raster_overlay_arrow_layer_id == runtime.layer_id:
+            self._end_raster_overlay_arrow_drag()
         scheduler = runtime.tile_scheduler
         if scheduler is not None:
             try:
@@ -371,6 +430,7 @@ class TiledRasterOverlayMixin:
                     "Failed shutting down removed raster overlay tile scheduler: %s",
                     exc,
                 )
+        self.invalidate_display_range(runtime.backend)
         self._remove_stale_tile_items(
             runtime.tile_items,
             list(runtime.tile_items.keys()),
@@ -378,7 +438,8 @@ class TiledRasterOverlayMixin:
         runtime.tile_items.clear()
         runtime.current_visible_keys = ()
         runtime.last_visible_tile_count = 0
-        self.refresh_visible_tiles()
+        self._refresh_visible_raster_overlay_tiles()
+        self._refresh_status_overlay()
         self._notify_host_large_image_document_changed()
         return True
 
@@ -398,6 +459,7 @@ class TiledRasterOverlayMixin:
                     "opacity": float(runtime.opacity),
                     "z_index": float(runtime.z_index),
                     "page_index": int(runtime.page_index),
+                    "page_locked": bool(runtime.page_locked),
                     "tx": float(runtime.tx),
                     "ty": float(runtime.ty),
                     "sx": float(runtime.sx),
@@ -419,7 +481,13 @@ class TiledRasterOverlayMixin:
         runtime.current_visible_keys = ()
         runtime.last_visible_tile_count = 0
 
-    def set_raster_overlay_layer_page(self, layer_id: str, page_index: int) -> bool:
+    def set_raster_overlay_layer_page(
+        self,
+        layer_id: str,
+        page_index: int,
+        *,
+        lock_page: bool | None = None,
+    ) -> bool:
         runtime = self._raster_overlay_layers.get(str(layer_id or ""))
         if runtime is None:
             return False
@@ -435,7 +503,11 @@ class TiledRasterOverlayMixin:
             page_count = 1
         normalized = max(0, min(int(page_index), page_count - 1))
         if int(runtime.page_index) == normalized:
+            if lock_page is not None:
+                runtime.page_locked = bool(lock_page)
             return False
+        # Cancel pending async reads BEFORE mutating backend page index to prevent cross-page mixing.
+        self._reset_raster_overlay_runtime_tiles(runtime)
         try:
             backend.set_page(normalized)
         except Exception as exc:
@@ -447,8 +519,10 @@ class TiledRasterOverlayMixin:
             )
             return False
         runtime.page_index = normalized
-        self._reset_raster_overlay_runtime_tiles(runtime)
-        self.refresh_visible_tiles()
+        if lock_page is not None:
+            runtime.page_locked = bool(lock_page)
+        self._refresh_visible_raster_overlay_tiles()
+        self._refresh_status_overlay()
         self._notify_host_large_image_document_changed()
         return True
 
@@ -459,7 +533,10 @@ class TiledRasterOverlayMixin:
         base_page_count: int,
     ) -> None:
         changed = False
+        target_page = int(base_page)
         for runtime in self._raster_overlay_layers.values():
+            if bool(runtime.page_locked):
+                continue
             backend = runtime.backend
             try:
                 overlay_page_count = int(
@@ -474,21 +551,24 @@ class TiledRasterOverlayMixin:
                 overlay_page_count = 1
             if overlay_page_count != int(base_page_count) or overlay_page_count <= 1:
                 continue
+            if int(runtime.page_index) == target_page:
+                continue
+            self._reset_raster_overlay_runtime_tiles(runtime)
             try:
-                backend.set_page(int(base_page))
+                backend.set_page(target_page)
             except Exception as exc:
                 logger.debug(
                     "Failed syncing overlay %s to page %s: %s",
                     runtime.layer_id,
-                    base_page,
+                    target_page,
                     exc,
                 )
                 continue
-            runtime.page_index = int(base_page)
-            self._reset_raster_overlay_runtime_tiles(runtime)
+            runtime.page_index = target_page
             changed = True
         if changed:
-            self.refresh_visible_tiles()
+            self._refresh_visible_raster_overlay_tiles()
+            self._refresh_status_overlay()
             self._notify_host_large_image_document_changed()
 
     def set_selected_label_value(self, label_value: int | None) -> None:
@@ -499,10 +579,9 @@ class TiledRasterOverlayMixin:
         if normalized == self._selected_label_value:
             return
         self._selected_label_value = normalized
-        self._label_tile_cache.clear()
-        self._label_tile_scheduler.reset()
+        self._rebuild_label_scheduler(reuse_cache=True)
         self._clear_label_tile_items()
-        self.refresh_visible_tiles()
+        self._refresh_visible_label_tiles()
         self._notify_host_large_image_document_changed()
 
     def selected_label_value(self) -> int | None:
@@ -652,6 +731,8 @@ class TiledRasterOverlayMixin:
         if selected is None:
             return None
         _layer_id, runtime = selected
+        if not bool(getattr(runtime, "visible", True)):
+            return None
         handles = self._raster_overlay_arrow_handles(runtime)
         for handle, payload in handles.items():
             hit_rect = payload.get("hit")
@@ -666,6 +747,8 @@ class TiledRasterOverlayMixin:
         if selected is None:
             return False
         layer_id, runtime = selected
+        if not bool(getattr(runtime, "visible", True)):
+            return False
         handle_name = str(handle or "").strip().lower()
         if handle_name not in RASTER_OVERLAY_ARROW_HANDLES:
             return False
@@ -775,6 +858,7 @@ class TiledRasterOverlayMixin:
         self._raster_overlay_arrow_start_sy = 1.0
         self._raster_overlay_arrow_start_rotation = 0.0
         self._raster_overlay_arrow_start_angle_deg = None
+        self.restoreCursor()
         self._notify_host_large_image_document_changed()
         self.viewport().update()
 
@@ -782,7 +866,7 @@ class TiledRasterOverlayMixin:
         self, layer_id: str, scene_pos: QtCore.QPointF
     ) -> bool:
         runtime = self._raster_overlay_runtime(layer_id)
-        if runtime is None:
+        if runtime is None or not bool(getattr(runtime, "visible", True)):
             return False
         host = getattr(self, "_host_window", None)
         ensure_context = getattr(host, "_ensure_raster_alignment_context", None)
@@ -855,6 +939,7 @@ class TiledRasterOverlayMixin:
         self._raster_overlay_drag_start_pos = None
         self._raster_overlay_drag_start_tx = 0.0
         self._raster_overlay_drag_start_ty = 0.0
+        self.restoreCursor()
         self._notify_host_large_image_document_changed()
 
     def _handle_raster_overlay_arrow_hover(self, scene_pos: QtCore.QPointF) -> bool:
@@ -921,16 +1006,29 @@ class TiledRasterOverlayMixin:
         x, y = coords
         tile_x = x // self.tile_size
         tile_y = y // self.tile_size
-        key = (tile_x, tile_y)
+        page_getter = getattr(backend, "get_current_page", None)
+        try:
+            page_idx = int(page_getter() or 0) if callable(page_getter) else 0
+        except Exception:
+            page_idx = int(self._label_page_index or 0)
+        key = (id(backend), page_idx, tile_x, tile_y)
         cached = self._label_value_tile_cache.get(key)
-        if cached is None:
-            region = backend.read_region(
-                tile_x * self.tile_size,
-                tile_y * self.tile_size,
-                self.tile_size,
-                self.tile_size,
-                level=0,
-            )
+        if cached is not None:
+            self._label_value_tile_cache.move_to_end(key)
+        else:
+            try:
+                region = backend.read_region(
+                    tile_x * self.tile_size,
+                    tile_y * self.tile_size,
+                    self.tile_size,
+                    self.tile_size,
+                    level=0,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading label tile (%s, %s): %s", tile_x, tile_y, exc
+                )
+                return None
             cached = np.asarray(region)
             self._label_value_tile_cache[key] = cached
             self._label_value_tile_cache.move_to_end(key)
@@ -960,7 +1058,7 @@ class TiledRasterOverlayMixin:
     def _update_label_hover_status(self, scene_pos: QtCore.QPointF) -> None:
         backend = self._label_backend
         host = getattr(self, "_host_window", None)
-        if backend is None or host is None:
+        if backend is None or host is None or not bool(self._label_overlay_visible):
             self._last_hovered_label_value = None
             return
         label_value = self.label_value_at(scene_pos)

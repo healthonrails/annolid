@@ -9,6 +9,7 @@ from annolid.gui.overlay.vector_overlay import (
     VectorShape,
     overlay_transform_from_dict,
 )
+from annolid.utils.coerce import safe_float, safe_int
 
 
 @dataclass
@@ -90,24 +91,26 @@ def raster_label_layer_from_state(
     *,
     mapping_table: dict[int, dict] | None = None,
 ) -> RasterLabelLayer | None:
-    data = dict(state or {})
+    if not isinstance(state, dict):
+        return None
+    data = state
     source_path = str(data.get("source_path", "") or "")
     if not source_path:
         return None
     name = Path(source_path).stem or "Label Overlay"
-    raw_opacity = data.get("opacity")
-    raw_page_index = data.get("page_index")
+    opacity = safe_float(data.get("opacity"), default=0.45)
+    page_index = safe_int(data.get("page_index"), default=0)
     return RasterLabelLayer(
         id="label_image_overlay",
         name=name,
         visible=bool(data.get("visible", True)),
-        opacity=0.45 if raw_opacity is None else float(raw_opacity),
+        opacity=max(0.0, min(1.0, float(0.45 if opacity is None else opacity))),
         locked=True,
         z_index=20,
         transform=affine_transform_from_dict(data.get("transform")),
         mapping_table=dict(mapping_table or {}),
         source_path=source_path,
-        page_index=0 if raw_page_index is None else int(raw_page_index),
+        page_index=max(0, int(page_index or 0)),
     )
 
 
@@ -116,31 +119,39 @@ def vector_overlay_layer_from_record(
     *,
     shapes: list[VectorShape] | None = None,
 ) -> VectorOverlayLayer | None:
-    data = dict(record or {})
+    if not isinstance(record, dict):
+        return None
+    data = record
     overlay_id = str(data.get("id", "") or "")
     if not overlay_id:
         return None
     transform = overlay_transform_from_dict(data.get("transform"))
     source_path = str(data.get("source", "") or "")
-    metadata = dict(data.get("metadata") or {})
+    raw_meta = data.get("metadata")
+    metadata = dict(raw_meta) if isinstance(raw_meta, dict) else {}
     name = str(metadata.get("layer_name") or Path(source_path).stem or overlay_id)
     shape_items = list(shapes or [])
     raw_shape_count = data.get("shape_count")
+    parsed_count = (
+        len(shape_items)
+        if raw_shape_count is None
+        else max(0, int(safe_int(raw_shape_count, default=len(shape_items)) or 0))
+    )
+    raw_locked = data.get("locked")
+    locked = False if raw_locked is None else bool(raw_locked)
     return VectorOverlayLayer(
         id=overlay_id,
         name=name,
         visible=bool(transform.visible),
-        opacity=float(transform.opacity),
-        locked=False,
-        z_index=int(transform.z_order),
+        opacity=max(0.0, min(1.0, float(transform.opacity))),
+        locked=locked,
+        z_index=float(transform.z_order),
         transform=affine_transform_from_overlay(transform),
         shapes=shape_items,
         source_path=source_path,
         source_kind=str(
             data.get("source_kind") or metadata.get("source_kind") or "svg"
         ),
-        shape_count=(
-            len(shape_items) if raw_shape_count is None else int(raw_shape_count)
-        ),
+        shape_count=parsed_count,
         metadata=metadata,
     )

@@ -2,24 +2,35 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from uuid import uuid4
 
 from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.large_image import open_large_image
+from annolid.utils.coerce import safe_float, safe_int
 from annolid.utils.logger import logger
 
 __all__ = ["RasterLayerController"]
 
 
 def _opt_float(mapping: dict | None, key: str, default: float) -> float:
-    raw = (mapping or {}).get(key)
-    return float(default) if raw is None else float(raw)
+    val = safe_float((mapping or {}).get(key), default=default)
+    if val is None or not math.isfinite(val):
+        return float(default)
+    return float(val)
 
 
 def _opt_int(mapping: dict | None, key: str, default: int) -> int:
-    raw = (mapping or {}).get(key)
-    return int(default) if raw is None else int(raw)
+    val = safe_int((mapping or {}).get(key), default=default)
+    return int(default) if val is None else int(val)
+
+
+def _normalize_angle_deg(angle_deg: float) -> float:
+    if not math.isfinite(angle_deg):
+        return 0.0
+    wrapped = ((float(angle_deg) + 180.0) % 360.0) - 180.0
+    return 180.0 if wrapped == -180.0 else wrapped
 
 
 def _find_raster_layer_record(records: list[dict], layer_id: str) -> dict | None:
@@ -76,6 +87,28 @@ class RasterLayerController(WindowControllerBase):
         fn = getattr(self._window, "_base_raster_layer_z_index", None)
         return float(fn()) if callable(fn) else 0.0
 
+    def _resolve_source_path(self, raw_path: str | Path) -> Path | None:
+        text = str(raw_path or "").strip()
+        if not text:
+            return None
+        candidate = Path(text).expanduser()
+        if candidate.exists() or candidate.is_absolute():
+            return candidate
+        win = self._window
+        label_file = getattr(win, "labelFile", None)
+        for anchor in (
+            getattr(label_file, "filename", None),
+            getattr(win, "filename", None),
+            getattr(win, "imagePath", None),
+        ):
+            anchor_text = str(anchor or "").strip()
+            if not anchor_text:
+                continue
+            resolved = Path(anchor_text).expanduser().parent / candidate
+            if resolved.exists():
+                return resolved
+        return candidate
+
     def set_transform(
         self,
         layer_id: str,
@@ -109,6 +142,11 @@ class RasterLayerController(WindowControllerBase):
         next_sx = max(1e-6, cur_sx if sx is None else float(sx))
         next_sy = max(1e-6, cur_sy if sy is None else float(sy))
         next_rotation = cur_rotation if rotation_deg is None else float(rotation_deg)
+        if not all(
+            math.isfinite(v)
+            for v in (next_tx, next_ty, next_sx, next_sy, next_rotation)
+        ):
+            return False
         if (
             abs(cur_tx - next_tx) < 1e-9
             and abs(cur_ty - next_ty) < 1e-9
@@ -263,11 +301,10 @@ class RasterLayerController(WindowControllerBase):
         if target_record is None:
             return False
         current_rotation = _opt_float(target_record, "rotation_deg", 0.0)
-        next_rotation = current_rotation + float(delta_deg)
-        while next_rotation > 180.0:
-            next_rotation -= 360.0
-        while next_rotation <= -180.0:
-            next_rotation += 360.0
+        delta_val = safe_float(delta_deg, default=None)
+        if delta_val is None or not math.isfinite(delta_val):
+            return False
+        next_rotation = _normalize_angle_deg(current_rotation + delta_val)
         return bool(
             self._win_method("setRasterImageLayerTransform", self.set_transform)(
                 layer_id,
@@ -288,8 +325,10 @@ class RasterLayerController(WindowControllerBase):
         target_record = _find_raster_layer_record(records, layer_id)
         if target_record is None:
             return False
-        source_path = Path(str(target_record.get("source_path") or "")).expanduser()
-        if not source_path.exists():
+        source_path = self._resolve_source_path(
+            str(target_record.get("source_path") or "")
+        )
+        if source_path is None or not source_path.exists():
             return False
         large_view = getattr(win, "large_image_view", None)
         runtime = (
@@ -331,18 +370,36 @@ class RasterLayerController(WindowControllerBase):
                             exc,
                         )
         current_page = _opt_int(target_record, "page_index", 0)
-        if current_page == normalized_page:
+        if current_page == normalized_page and bool(
+            target_record.get("page_locked", False)
+        ):
             return False
-        target_record["page_index"] = int(normalized_page)
-        target_record["page_locked"] = True
-        self._set_records(records)
         if (
             runtime is not None
             and large_view is not None
             and hasattr(large_view, "set_raster_overlay_layer_page")
         ):
-            large_view.set_raster_overlay_layer_page(layer_id, int(normalized_page))
+            try:
+                changed = bool(
+                    large_view.set_raster_overlay_layer_page(
+                        layer_id, int(normalized_page), lock_page=True
+                    )
+                )
+            except TypeError:
+                changed = bool(
+                    large_view.set_raster_overlay_layer_page(
+                        layer_id, int(normalized_page)
+                    )
+                )
+            if not changed and current_page != normalized_page:
+                return False
+            target_record["page_index"] = int(normalized_page)
+            target_record["page_locked"] = True
+            self._set_records(records)
         else:
+            target_record["page_index"] = int(normalized_page)
+            target_record["page_locked"] = True
+            self._set_records(records)
             self._win_method(
                 "_restoreRasterImageLayersFromState", self.restore_from_state
             )()
@@ -509,6 +566,32 @@ class RasterLayerController(WindowControllerBase):
         self._sync_doc()
         return True
 
+    def _close_unreferenced_overlay_backends(
+        self,
+        candidates: list[object],
+        *,
+        active_backends: set[int],
+    ) -> None:
+        base_backend = getattr(self._window, "large_image_backend", None)
+        if base_backend is not None:
+            active_backends = active_backends | {id(base_backend)}
+        closed_ids: set[int] = set()
+        for backend in candidates:
+            if backend is None:
+                continue
+            bid = id(backend)
+            if bid in active_backends or bid in closed_ids:
+                continue
+            closed_ids.add(bid)
+            close_fn = getattr(backend, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed closing replaced raster overlay backend: %s", exc
+                    )
+
     def remove_layer(self, layer_id: str) -> bool:
         win = self._window
         layer_id = str(layer_id or "").strip()
@@ -524,10 +607,25 @@ class RasterLayerController(WindowControllerBase):
             return False
         self._set_records(kept)
         large_view = getattr(win, "large_image_view", None)
+        removed_backend = None
+        if large_view is not None and hasattr(large_view, "_raster_overlay_runtime"):
+            rt = large_view._raster_overlay_runtime(layer_id)
+            removed_backend = getattr(rt, "backend", None) if rt is not None else None
         if large_view is not None and hasattr(
             large_view, "remove_raster_overlay_layer"
         ):
             large_view.remove_raster_overlay_layer(layer_id)
+            if removed_backend is not None:
+                remaining_ids = {
+                    id(getattr(rt, "backend", None))
+                    for rt in (
+                        getattr(large_view, "_raster_overlay_layers", None) or {}
+                    ).values()
+                    if getattr(rt, "backend", None) is not None
+                }
+                self._close_unreferenced_overlay_backends(
+                    [removed_backend], active_backends=remaining_ids
+                )
         else:
             self._win_method(
                 "_restoreRasterImageLayersFromState", self.restore_from_state
@@ -541,18 +639,30 @@ class RasterLayerController(WindowControllerBase):
         large_view = getattr(win, "large_image_view", None)
         if large_view is None:
             return
+        existing_runtimes = dict(
+            getattr(large_view, "_raster_overlay_layers", {}) or {}
+        )
+        previous_backends = [
+            getattr(rt, "backend", None)
+            for rt in existing_runtimes.values()
+            if getattr(rt, "backend", None) is not None
+        ]
         if getattr(win, "_active_image_view", "") != "tiled":
             if hasattr(large_view, "clear_raster_overlay_layers"):
                 large_view.clear_raster_overlay_layers()
+            self._close_unreferenced_overlay_backends(
+                previous_backends, active_backends=set()
+            )
             return
         records = self._get_records()
         if not records:
             if hasattr(large_view, "clear_raster_overlay_layers"):
                 large_view.clear_raster_overlay_layers()
+            self._close_unreferenced_overlay_backends(
+                previous_backends, active_backends=set()
+            )
             return
-        existing_runtimes = dict(
-            getattr(large_view, "_raster_overlay_layers", {}) or {}
-        )
+        newly_opened_backends: list[object] = []
         layer_payloads: list[dict] = []
         base_backend = getattr(win, "large_image_backend", None)
         base_page = int(getattr(base_backend, "get_current_page", lambda: 0)() or 0)
@@ -563,11 +673,20 @@ class RasterLayerController(WindowControllerBase):
             key=lambda item: _opt_float(item, "z_index", 0.0),
         )
         for index, record in enumerate(ordered_records):
-            source_path = str((record or {}).get("source_path") or "").strip()
+            if not isinstance(record, dict):
+                continue
+            source_path = str(record.get("source_path") or "").strip()
             if not source_path:
                 continue
-            path = Path(source_path).expanduser()
-            if not path.exists():
+            path = self._resolve_source_path(source_path)
+            if path is None or not path.exists():
+                # Preserve unresolvable/unmounted layer metadata so alignment
+                # settings are never silently lost on save.
+                valid_records.append(dict(record))
+                logger.debug(
+                    "Raster overlay layer source missing; preserving record: %s",
+                    source_path,
+                )
                 continue
             layer_id = str(record.get("id") or "")
             if not layer_id:
@@ -584,25 +703,37 @@ class RasterLayerController(WindowControllerBase):
             else:
                 try:
                     backend = open_large_image(path)
-                except Exception:
+                    newly_opened_backends.append(backend)
+                except Exception as exc:
+                    valid_records.append(dict(record))
+                    logger.debug(
+                        "Failed opening raster overlay layer %s; preserving record: %s",
+                        path,
+                        exc,
+                    )
                     continue
             target_page = _opt_int(record, "page_index", 0)
             try:
                 overlay_page_count = int(
                     getattr(backend, "get_page_count", lambda: 1)() or 1
                 )
-            except Exception:
+            except Exception as exc:
+                logger.debug("Failed querying overlay page count for %s: %s", path, exc)
                 overlay_page_count = 1
+            page_locked = bool(record.get("page_locked", False))
             if (
                 overlay_page_count == base_page_count
                 and overlay_page_count > 1
-                and not bool(record.get("page_locked", False))
+                and not page_locked
             ):
                 target_page = base_page
             target_page = max(0, min(target_page, max(0, overlay_page_count - 1)))
             try:
                 backend.set_page(target_page)
-            except Exception:
+            except Exception as exc:
+                logger.debug(
+                    "Failed setting overlay page %s for %s: %s", target_page, path, exc
+                )
                 target_page = int(
                     getattr(backend, "get_current_page", lambda: 0)() or 0
                 )
@@ -615,23 +746,23 @@ class RasterLayerController(WindowControllerBase):
             sx = max(1e-6, _opt_float(record, "sx", 1.0))
             sy = max(1e-6, _opt_float(record, "sy", 1.0))
             rotation_deg = _opt_float(record, "rotation_deg", 0.0)
-            layer_payloads.append(
-                {
-                    "id": layer_id,
-                    "name": layer_name,
-                    "source_path": str(path),
-                    "backend": backend,
-                    "visible": visible,
-                    "opacity": opacity,
-                    "z_index": z_index,
-                    "page_index": int(target_page),
-                    "tx": tx,
-                    "ty": ty,
-                    "sx": sx,
-                    "sy": sy,
-                    "rotation_deg": rotation_deg,
-                }
-            )
+            payload_item = {
+                "id": layer_id,
+                "name": layer_name,
+                "source_path": str(path),
+                "backend": backend,
+                "visible": visible,
+                "opacity": opacity,
+                "z_index": z_index,
+                "page_index": int(target_page),
+                "page_locked": page_locked,
+                "tx": tx,
+                "ty": ty,
+                "sx": sx,
+                "sy": sy,
+                "rotation_deg": rotation_deg,
+            }
+            layer_payloads.append(payload_item)
             valid_record = {
                 "id": layer_id,
                 "name": layer_name,
@@ -646,11 +777,29 @@ class RasterLayerController(WindowControllerBase):
                 "sy": sy,
                 "rotation_deg": rotation_deg,
             }
-            if bool(record.get("page_locked", False)):
+            if page_locked:
                 valid_record["page_locked"] = True
             valid_records.append(valid_record)
         if hasattr(large_view, "set_raster_overlay_layers"):
-            large_view.set_raster_overlay_layers(layer_payloads)
+            try:
+                large_view.set_raster_overlay_layers(layer_payloads)
+            except Exception:
+                self._close_unreferenced_overlay_backends(
+                    newly_opened_backends,
+                    active_backends={id(b) for b in previous_backends},
+                )
+                raise
+            mounted_ids = {
+                id(getattr(rt, "backend", None))
+                for rt in (
+                    getattr(large_view, "_raster_overlay_layers", None) or {}
+                ).values()
+                if getattr(rt, "backend", None) is not None
+            }
+            self._close_unreferenced_overlay_backends(
+                previous_backends + newly_opened_backends,
+                active_backends=mounted_ids,
+            )
         self._set_records(valid_records)
         self._sync_doc()
 
@@ -676,4 +825,31 @@ class RasterLayerController(WindowControllerBase):
             else []
         )
         if state:
-            self._set_records(state)
+            state_by_id = {
+                str(item.get("id") or ""): dict(item)
+                for item in state
+                if isinstance(item, dict) and str(item.get("id") or "")
+            }
+            existing_records = self._get_records()
+            merged: list[dict] = []
+            seen: set[str] = set()
+            for rec in existing_records:
+                if not isinstance(rec, dict):
+                    continue
+                rec_id = str(rec.get("id") or "")
+                if rec_id and rec_id in state_by_id:
+                    updated = dict(state_by_id[rec_id])
+                    if bool(rec.get("page_locked", False)):
+                        updated["page_locked"] = True
+                    merged.append(updated)
+                    seen.add(rec_id)
+                else:
+                    merged.append(dict(rec))
+            for item in state:
+                if not isinstance(item, dict):
+                    continue
+                rec_id = str(item.get("id") or "")
+                if rec_id and rec_id not in seen:
+                    merged.append(dict(item))
+                    seen.add(rec_id)
+            self._set_records(merged)

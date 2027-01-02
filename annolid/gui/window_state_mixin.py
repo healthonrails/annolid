@@ -96,16 +96,46 @@ class WindowStateMixin:
                 )
         if deleted and hasattr(self, "remLabels"):
             self.remLabels(deleted)
-        if deleted and hasattr(self, "setDirty"):
-            self.setDirty()
+        if deleted:
+            self._sync_undo_redo_actions()
+            if active_editor is not canvas and hasattr(self, "_syncLargeImageDocument"):
+                self._syncLargeImageDocument()
+            if hasattr(self, "setDirty"):
+                self.setDirty()
 
     def duplicateSelectedShapes(self, _value=False) -> None:
         canvas = getattr(self, "canvas", None)
         if canvas is None:
             return
+        active_editor = canvas
+        if getattr(self, "_active_image_view", "canvas") == "tiled":
+            tiled = getattr(self, "large_image_view", None)
+            if tiled is not None:
+                active_editor = tiled
+                editor_selection = list(getattr(tiled, "selectedShapes", []) or [])
+                if editor_selection and callable(getattr(canvas, "selectShapes", None)):
+                    try:
+                        canvas.selectShapes(editor_selection)
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed syncing editor selection to canvas before duplicate: %s",
+                            exc,
+                        )
         duplicated = canvas.duplicateSelectedShapes() or []
-        if duplicated and hasattr(self, "setDirty"):
-            self.setDirty()
+        if duplicated and active_editor is not canvas:
+            try:
+                if hasattr(active_editor, "set_shapes"):
+                    active_editor.set_shapes(list(getattr(canvas, "shapes", []) or []))
+                if hasattr(active_editor, "set_selected_shapes"):
+                    active_editor.set_selected_shapes(list(duplicated))
+            except Exception as exc:
+                logger.debug("Failed refreshing tiled editor after duplicate: %s", exc)
+        if duplicated:
+            self._sync_undo_redo_actions()
+            if active_editor is not canvas and hasattr(self, "_syncLargeImageDocument"):
+                self._syncLargeImageDocument()
+            if hasattr(self, "setDirty"):
+                self.setDirty()
 
     def _sync_undo_redo_actions(self) -> None:
         canvas = getattr(self, "canvas", None)
@@ -138,6 +168,24 @@ class WindowStateMixin:
         if has_non_zone:
             canvas.setNegativeFrame(False)
 
+    def _sync_tiled_view_after_history_restore(self, canvas) -> None:
+        if getattr(self, "_active_image_view", "canvas") != "tiled":
+            return
+        tiled = getattr(self, "large_image_view", None)
+        if tiled is None:
+            return
+        try:
+            if hasattr(tiled, "set_shapes"):
+                tiled.set_shapes(list(getattr(canvas, "shapes", []) or []))
+            if hasattr(tiled, "set_selected_shapes"):
+                tiled.set_selected_shapes([])
+        except Exception as exc:
+            logger.debug(
+                "Failed syncing tiled view after undo/redo history restore: %s", exc
+            )
+        if hasattr(self, "_syncLargeImageDocument"):
+            self._syncLargeImageDocument()
+
     def undoShapeEdit(self, _value=False) -> None:
         canvas = getattr(self, "canvas", None)
         if canvas is None or not getattr(canvas, "isShapeRestorable", False):
@@ -148,6 +196,7 @@ class WindowStateMixin:
             if hasattr(self, "loadShapes"):
                 self.loadShapes(canvas.shapes, replace=True, preserve_caption=True)
             self._sync_negative_frame_after_history_restore()
+            self._sync_tiled_view_after_history_restore(canvas)
         finally:
             canvas._restoring_history = False
         self._sync_undo_redo_actions()
@@ -164,6 +213,7 @@ class WindowStateMixin:
             if hasattr(self, "loadShapes"):
                 self.loadShapes(canvas.shapes, replace=True, preserve_caption=True)
             self._sync_negative_frame_after_history_restore()
+            self._sync_tiled_view_after_history_restore(canvas)
         finally:
             canvas._restoring_history = False
         self._sync_undo_redo_actions()
@@ -531,6 +581,16 @@ class WindowStateMixin:
         if not image_path or not bool(is_large_tiff_fn(image_path)) or backend is None:
             self.large_image_document = None
             self._updateLargeImageModeWidgets()
+            if getattr(self, "viewer_layer_dock", None) is not None:
+                refresh_layer_dock = getattr(self, "_refreshViewerLayerDock", None)
+                if callable(refresh_layer_dock):
+                    try:
+                        refresh_layer_dock()
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed clearing viewer layer dock without large image: %s",
+                            exc,
+                        )
             return None
         page_count = max(1, int(getattr(backend, "get_page_count", lambda: 1)() or 1))
         current_page = int(getattr(backend, "get_current_page", lambda: 0)() or 0)

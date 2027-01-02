@@ -138,6 +138,7 @@ class PlaybackDrawMixin:
             getattr(self, "large_image_backend", None) is not None
             or getattr(self, "_active_image_view", "canvas") != "canvas"
         )
+        previous_backend = getattr(self, "large_image_backend", None)
         self.labelList.clear()
         self.image = QtGui.QImage()
         self.filename = None
@@ -147,10 +148,55 @@ class PlaybackDrawMixin:
         self.otherData = None
         self.large_image_backend = None
         self._active_image_view = "canvas"
+        self._large_image_surface_reason = ""
+        self._selected_viewer_layer_id = None
+        cancel_large_opt = getattr(self, "_cancelLargeImageOptimization", None)
+        if callable(cancel_large_opt):
+            try:
+                cancel_large_opt(wait_ms=100)
+            except Exception as exc:
+                logger.debug(
+                    "Failed cancelling large-image optimization in resetState: %s",
+                    exc,
+                )
+        clear_stack_nav = getattr(self, "_clear_large_image_stack_navigation", None)
+        if callable(clear_stack_nav):
+            try:
+                clear_stack_nav()
+            except Exception as exc:
+                logger.debug(
+                    "Failed clearing large-image stack navigation in resetState: %s",
+                    exc,
+                )
+        set_docks_active = getattr(self, "setLargeImageDocksActive", None)
+        if had_large_image and callable(set_docks_active):
+            try:
+                set_docks_active(False)
+            except Exception as exc:
+                logger.debug(
+                    "Failed deactivating large-image docks in resetState: %s", exc
+                )
         if had_large_image and getattr(self, "large_image_view", None) is not None:
             self.large_image_view.clear()
+        if previous_backend is not None:
+            close_fn = getattr(previous_backend, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed closing large-image backend in resetState: %s", exc
+                    )
         if hasattr(self, "_refreshVectorOverlayDock"):
             self._refreshVectorOverlayDock()
+        sync_large_doc = getattr(self, "_syncLargeImageDocument", None)
+        if had_large_image and callable(sync_large_doc):
+            try:
+                sync_large_doc()
+            except Exception as exc:
+                logger.debug(
+                    "Failed syncing large-image document in resetState: %s", exc
+                )
         viewer_stack = getattr(self, "_viewer_stack", None)
         canvas = getattr(self, "canvas", None)
         if (

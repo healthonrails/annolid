@@ -226,42 +226,37 @@ class VectorOverlayDockWidget(QtWidgets.QDockWidget):
         self._overlay_map = {
             str(overlay.get("id") or ""): dict(overlay or {}) for overlay in overlays
         }
+        target_id = previous_id if previous_id in self._overlay_map else None
         with QtCore.QSignalBlocker(self.overlay_list):
             self.overlay_list.clear()
+            target_item = None
             for overlay in overlays:
                 overlay_id = str((overlay or {}).get("id") or "")
                 source = Path(str((overlay or {}).get("source") or overlay_id)).name
                 item = QtWidgets.QListWidgetItem(source)
                 item.setData(QtCore.Qt.UserRole, overlay_id)
                 self.overlay_list.addItem(item)
-        target_id = previous_id if previous_id in self._overlay_map else None
-        app = QtWidgets.QApplication.instance()
-        platform_name = ""
-        try:
-            platform_name = str(app.platformName() or "").lower() if app else ""
-        except Exception:
-            platform_name = ""
-        headless_platform = platform_name in {"minimal", "offscreen"}
-        if target_id:
-            self._current_overlay_id = target_id
-            if not headless_platform:
-                for index in range(self.overlay_list.count()):
-                    item = self.overlay_list.item(index)
-                    if str(item.data(QtCore.Qt.UserRole) or "") == target_id:
-                        self.overlay_list.setCurrentItem(item)
-                        return
-            self._load_overlay(self._overlay_map.get(target_id))
-            return
-        if self.overlay_list.count() > 0:
-            first_item = self.overlay_list.item(0)
-            self._current_overlay_id = str(first_item.data(QtCore.Qt.UserRole) or "")
-            if headless_platform:
-                self._load_overlay(self._overlay_map.get(self._current_overlay_id))
-            else:
+                if target_id and overlay_id == target_id and target_item is None:
+                    target_item = item
+            if target_item is not None:
+                self.overlay_list.setCurrentItem(target_item)
+            elif self.overlay_list.count() > 0:
                 self.overlay_list.setCurrentRow(0)
-        else:
-            self._current_overlay_id = None
-            self._load_overlay(None)
+                first_item = self.overlay_list.item(0)
+                target_id = (
+                    str(first_item.data(QtCore.Qt.UserRole) or "")
+                    if first_item is not None
+                    else None
+                )
+            else:
+                target_id = None
+        if target_id != previous_id:
+            self._current_pair_id = None
+        self._current_overlay_id = target_id
+        self._load_overlay(
+            self._overlay_map.get(target_id) if target_id else None,
+            emit_pair_selection=False,
+        )
 
     def _on_current_item_changed(self, current, _previous) -> None:
         overlay_id = str(current.data(QtCore.Qt.UserRole) or "") if current else None
@@ -322,7 +317,9 @@ class VectorOverlayDockWidget(QtWidgets.QDockWidget):
             )
         self.landmark_status_label.setText("\n".join(status_lines))
 
-    def _load_overlay(self, overlay: dict | None) -> None:
+    def _load_overlay(
+        self, overlay: dict | None, *, emit_pair_selection: bool = True
+    ) -> None:
         enabled = overlay is not None
         self._set_controls_enabled(enabled)
         if not enabled:
@@ -366,7 +363,7 @@ class VectorOverlayDockWidget(QtWidgets.QDockWidget):
         self.align_landmarks_button.setEnabled(matched_count >= 3)
         overlay_id = str((overlay or {}).get("id") or "")
         self._refresh_landmark_status(overlay_id)
-        if overlay_id:
+        if emit_pair_selection and overlay_id:
             self.overlayPairSelectionChanged.emit(
                 overlay_id, str(self._current_pair_id or "")
             )

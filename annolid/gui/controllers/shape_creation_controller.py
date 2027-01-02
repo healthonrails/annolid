@@ -19,6 +19,33 @@ __all__ = ["ShapeCreationController"]
 class ShapeCreationController(WindowControllerBase):
     """Coordinate new-shape labeling, keypoint sequences, and overlapping-polygon ownership."""
 
+    def _sync_created_shapes_to_canvas(self, editor: Any, shapes: list[Any]) -> None:
+        win = self._window
+        canvas = getattr(win, "canvas", None)
+        if canvas is None or editor is canvas or not shapes:
+            return
+        canvas_shapes = getattr(canvas, "shapes", None)
+        if not isinstance(canvas_shapes, list):
+            return
+        added = False
+        visible_map = getattr(canvas, "visible", None)
+        for shape in shapes:
+            if shape not in canvas_shapes:
+                canvas_shapes.append(shape)
+                added = True
+            if isinstance(visible_map, dict):
+                visible_map[shape] = True
+        if added:
+            store_fn = getattr(canvas, "storeShapes", None)
+            if callable(store_fn):
+                try:
+                    store_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed recording canvas backup after tiled shape creation: %s",
+                        exc,
+                    )
+
     def _active_editor(self) -> Any:
         fn = getattr(self._window, "_active_shape_editor", None)
         return fn() if callable(fn) else getattr(self._window, "canvas", None)
@@ -138,6 +165,7 @@ class ShapeCreationController(WindowControllerBase):
                         preselected_polygons=preselected_polygons,
                     )
                     win.addLabel(shape)
+                self._sync_created_shapes_to_canvas(editor, list(shapes or []))
                 if (
                     hasattr(win.canvas, "isNegativeFrame")
                     and win.canvas.isNegativeFrame()
@@ -202,6 +230,7 @@ class ShapeCreationController(WindowControllerBase):
                 preselected_polygons=preselected_polygons,
             )
             win.addLabel(shape)
+        self._sync_created_shapes_to_canvas(editor, list(shapes or []))
         if hasattr(canvas, "isNegativeFrame") and canvas.isNegativeFrame():
             canvas.setNegativeFrame(False)
         if editor is canvas and getattr(canvas, "shapesBackups", None):

@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LARGE_IMAGE_CACHE_MAX_ENTRIES = 12
 DEFAULT_LARGE_IMAGE_CACHE_MAX_SIZE_BYTES = 20 * 1024 * 1024 * 1024
 DEFAULT_STALE_TMP_MAX_AGE_SECONDS = 3600.0
 MAX_CACHE_STEM_LENGTH = 100
+_ALLOWED_CACHE_SUFFIXES = (".pyramidal.tif", ".tmp.tif")
+_ACTIVE_TMP_LOCK = threading.Lock()
+_ACTIVE_TMP_PATHS: set[str] = set()
 
 
 def large_image_cache_root() -> Path:
@@ -61,12 +68,14 @@ def sweep_stale_large_image_temp_files(
     if not root.exists():
         return []
     protected = {str(Path(path).expanduser().resolve()) for path in keep_paths}
+    with _ACTIVE_TMP_LOCK:
+        protected.update(_ACTIVE_TMP_PATHS)
     now = time.time()
     min_age = max(0.0, float(max_age_seconds))
     removed: list[Path] = []
     for path in sorted(root.glob("*.tmp.tif")):
         try:
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
             resolved = str(path.expanduser().resolve())
             if resolved in protected:
@@ -87,7 +96,13 @@ def resolve_fresh_optimized_large_image_path(source_path: str | Path) -> Path | 
         cache_path = optimized_large_image_cache_path(source_path)
     except OSError:
         return None
-    return cache_path if cache_path.exists() else None
+    if not cache_path.exists() or cache_path.is_symlink() or not cache_path.is_file():
+        return None
+    try:
+        os.utime(cache_path, None)
+    except OSError:
+        pass
+    return cache_path
 
 
 def list_large_image_cache_entries() -> list[LargeImageCacheEntry]:
@@ -97,6 +112,8 @@ def list_large_image_cache_entries() -> list[LargeImageCacheEntry]:
     entries: list[LargeImageCacheEntry] = []
     for path in root.glob("*.pyramidal.tif"):
         try:
+            if path.is_symlink() or not path.is_file():
+                continue
             stat = path.stat()
         except OSError:
             continue
@@ -112,14 +129,38 @@ def list_large_image_cache_entries() -> list[LargeImageCacheEntry]:
 
 
 def large_image_cache_size_bytes() -> int:
-    return sum(entry.size_bytes for entry in list_large_image_cache_entries())
+    total = sum(entry.size_bytes for entry in list_large_image_cache_entries())
+    root = large_image_cache_root()
+    if root.exists():
+        for tmp_path in root.glob("*.tmp.tif"):
+            try:
+                if not tmp_path.is_symlink() and tmp_path.is_file():
+                    total += int(tmp_path.stat().st_size)
+            except OSError:
+                continue
+    return total
 
 
 def remove_large_image_cache_file(cache_path: str | Path) -> bool:
     path = Path(cache_path).expanduser()
-    if not path.exists():
+    if path.is_symlink() or not path.exists() or not path.is_file():
         return False
-    path.unlink()
+    if not any(path.name.endswith(suffix) for suffix in _ALLOWED_CACHE_SUFFIXES):
+        logger.warning(
+            "Refusing to remove non-cache file outside allowed suffixes: %s", path
+        )
+        return False
+    try:
+        cache_root = large_image_cache_root().expanduser().resolve()
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if not resolved.is_relative_to(cache_root):
+        logger.warning(
+            "Refusing to remove file outside large_image_cache_root: %s", path
+        )
+        return False
+    resolved.unlink()
     return True
 
 
@@ -222,9 +263,44 @@ def optimize_large_tiff_for_viewing(
     import tempfile
 
     image = pyvips.Image.new_from_file(str(source), access="sequential")
+    get_typeof = getattr(image, "get_typeof", None)
+    get_field = getattr(image, "get", None)
+    if callable(get_typeof) and callable(get_field):
+        try:
+            n_pages = (
+                int(get_field("n-pages") or 1)
+                if int(get_typeof("n-pages") or 0) > 0
+                else 1
+            )
+            n_subifds = (
+                int(get_field("n-subifds") or 0)
+                if int(get_typeof("n-subifds") or 0) > 0
+                else 0
+            )
+            if n_pages > 1 and n_subifds == 0:
+                page1 = pyvips.Image.new_from_file(
+                    str(source), page=1, access="sequential"
+                )
+                if int(page1.width) == int(image.width) and int(page1.height) == int(
+                    image.height
+                ):
+                    raise ValueError(
+                        "Cannot build single-page pyramidal cache for multi-page TIFF stack "
+                        f"({n_pages} pages): {source}"
+                    )
+        except ValueError:
+            raise
+        except Exception:
+            logger.debug(
+                "Could not inspect TIFF page count before optimization for %s",
+                source,
+                exc_info=True,
+            )
+
     image_format = str(getattr(image, "format", "uchar") or "uchar").lower()
     image_bands = int(getattr(image, "bands", 3) or 3)
     use_jpeg = image_format == "uchar" and image_bands in {1, 3}
+    aligned_tile = max(128, ((int(tile_size) + 15) // 16) * 16)
     tmp_fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp.tif",
@@ -232,14 +308,17 @@ def optimize_large_tiff_for_viewing(
     )
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
+    tmp_resolved = str(tmp_path.resolve())
+    with _ACTIVE_TMP_LOCK:
+        _ACTIVE_TMP_PATHS.add(tmp_resolved)
     try:
         save_kwargs: dict[str, object] = {
             "tile": True,
             "pyramid": True,
             "subifd": True,
             "bigtiff": True,
-            "tile_width": max(128, int(tile_size)),
-            "tile_height": max(128, int(tile_size)),
+            "tile_width": aligned_tile,
+            "tile_height": aligned_tile,
             "compression": "jpeg" if use_jpeg else "deflate",
             "properties": True,
         }
@@ -254,6 +333,9 @@ def optimize_large_tiff_for_viewing(
         except OSError:
             pass
         raise
+    finally:
+        with _ACTIVE_TMP_LOCK:
+            _ACTIVE_TMP_PATHS.discard(tmp_resolved)
     prune_large_image_caches(
         max_entries=max_cache_entries,
         max_size_bytes=max_cache_size_bytes,

@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+from annolid.utils.coerce import safe_float, safe_int
+
 
 @dataclass
 class OverlayTransform:
@@ -56,16 +58,22 @@ def vector_shape_from_dict(
 ) -> VectorShape | None:
     if isinstance(value, VectorShape):
         return value
-    data = dict(value or {})
+    if not isinstance(value, dict):
+        return None
+    data = value
     shape_id = str(data.get("id", "") or "")
     kind = str(data.get("kind", "") or "")
     if not shape_id or not kind:
         return None
-    points = [
-        (float(point[0]), float(point[1]))
-        for point in list(data.get("points") or [])
-        if isinstance(point, (list, tuple)) and len(point) >= 2
-    ]
+    raw_points = data.get("points")
+    points: list[tuple[float, float]] = []
+    if isinstance(raw_points, (list, tuple)):
+        for point in raw_points:
+            if isinstance(point, (list, tuple)) and len(point) >= 2:
+                px = safe_float(point[0], default=None)
+                py = safe_float(point[1], default=None)
+                if px is not None and py is not None:
+                    points.append((px, py))
     return VectorShape(
         id=shape_id,
         kind=kind,
@@ -133,16 +141,25 @@ def overlay_transform_from_dict(
     default: OverlayTransform | None = None,
 ) -> OverlayTransform:
     base = default or OverlayTransform()
-    data = dict(value or {})
+    data = value if isinstance(value, dict) else {}
+    tx = safe_float(data.get("tx"), default=base.tx)
+    ty = safe_float(data.get("ty"), default=base.ty)
+    sx = safe_float(data.get("sx"), default=base.sx)
+    sy = safe_float(data.get("sy"), default=base.sy)
+    rotation_deg = safe_float(data.get("rotation_deg"), default=base.rotation_deg)
+    opacity = safe_float(data.get("opacity"), default=base.opacity)
+    z_order = safe_int(data.get("z_order"), default=base.z_order)
+    raw_visible = data.get("visible")
+    visible = base.visible if raw_visible is None else bool(raw_visible)
     return OverlayTransform(
-        tx=float(data.get("tx", base.tx)),
-        ty=float(data.get("ty", base.ty)),
-        sx=float(data.get("sx", base.sx)),
-        sy=float(data.get("sy", base.sy)),
-        rotation_deg=float(data.get("rotation_deg", base.rotation_deg)),
-        opacity=float(data.get("opacity", base.opacity)),
-        visible=bool(data.get("visible", base.visible)),
-        z_order=int(data.get("z_order", base.z_order)),
+        tx=float(base.tx if tx is None else tx),
+        ty=float(base.ty if ty is None else ty),
+        sx=float(base.sx if sx is None else sx),
+        sy=float(base.sy if sy is None else sy),
+        rotation_deg=float(base.rotation_deg if rotation_deg is None else rotation_deg),
+        opacity=max(0.0, min(1.0, float(base.opacity if opacity is None else opacity))),
+        visible=visible,
+        z_order=int(base.z_order if z_order is None else z_order),
     )
 
 
@@ -161,7 +178,9 @@ def overlay_landmark_pair_to_dict(
 def overlay_landmark_pair_from_dict(
     value: dict[str, Any] | None,
 ) -> OverlayLandmarkPairState | None:
-    data = dict(value or {})
+    if not isinstance(value, dict):
+        return None
+    data = value
     pair_id = str(data.get("pair_id", "") or "")
     if not pair_id:
         return None
@@ -175,45 +194,55 @@ def overlay_landmark_pair_from_dict(
 
 
 def overlay_record_from_dict(value: dict[str, Any] | None) -> OverlayRecordModel | None:
-    data = dict(value or {})
+    if not isinstance(value, dict):
+        return None
+    data = value
     overlay_id = str(data.get("id", "") or "")
     if not overlay_id:
         return None
-    metadata = dict(data.get("metadata") or {})
-    landmark_pairs = [
-        pair
-        for pair in (
-            overlay_landmark_pair_from_dict(item)
-            for item in list(
-                data.get("landmark_pairs") or metadata.get("landmark_pairs") or []
-            )
-        )
-        if pair is not None
-    ]
-    source_shapes = [
-        shape
-        for shape in (
-            vector_shape_from_dict(item)
-            for item in list(
-                data.get("source_shapes") or metadata.get("source_shapes") or []
-            )
-        )
-        if shape is not None
-    ]
-    editable_shapes = [
-        shape
-        for shape in (
-            vector_shape_from_dict(item)
-            for item in list(data.get("editable_shapes") or [])
-        )
-        if shape is not None
-    ]
+    raw_metadata = data.get("metadata")
+    metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+    raw_pairs = data.get("landmark_pairs")
+    if not isinstance(raw_pairs, (list, tuple)):
+        raw_pairs = metadata.get("landmark_pairs")
+    landmark_pairs = (
+        [
+            pair
+            for pair in (overlay_landmark_pair_from_dict(item) for item in raw_pairs)
+            if pair is not None
+        ]
+        if isinstance(raw_pairs, (list, tuple))
+        else []
+    )
+    raw_source = data.get("source_shapes")
+    if not isinstance(raw_source, (list, tuple)):
+        raw_source = metadata.get("source_shapes")
+    source_shapes = (
+        [
+            shape
+            for shape in (vector_shape_from_dict(item) for item in raw_source)
+            if shape is not None
+        ]
+        if isinstance(raw_source, (list, tuple))
+        else []
+    )
+    raw_editable = data.get("editable_shapes")
+    editable_shapes = (
+        [
+            shape
+            for shape in (vector_shape_from_dict(item) for item in raw_editable)
+            if shape is not None
+        ]
+        if isinstance(raw_editable, (list, tuple))
+        else []
+    )
     source_kind = str(data.get("source_kind") or metadata.get("source_kind") or "svg")
+    shape_count = safe_int(data.get("shape_count"), default=0)
     return OverlayRecordModel(
         id=overlay_id,
         source_path=str(data.get("source", "") or ""),
         source_kind=source_kind,
-        shape_count=int(data.get("shape_count", 0) or 0),
+        shape_count=max(0, int(shape_count or 0)),
         transform=overlay_transform_from_dict(data.get("transform")),
         metadata=metadata,
         source_shapes=list(source_shapes),
@@ -225,13 +254,15 @@ def overlay_record_from_dict(value: dict[str, Any] | None) -> OverlayRecordModel
 def overlay_record_to_dict(record: OverlayRecordModel) -> dict[str, Any]:
     metadata = dict(record.metadata or {})
     metadata.setdefault("source_kind", str(record.source_kind or "svg"))
-    metadata["source_shapes"] = [
+    serialized_source = [
         vector_shape_to_dict(shape) for shape in list(record.source_shapes or [])
     ]
-    metadata["landmark_pairs"] = [
+    serialized_pairs = [
         overlay_landmark_pair_to_dict(pair)
         for pair in list(record.landmark_pairs or [])
     ]
+    metadata["source_shapes"] = serialized_source
+    metadata["landmark_pairs"] = serialized_pairs
     return {
         "id": str(record.id or ""),
         "source": str(record.source_path or ""),
@@ -239,16 +270,11 @@ def overlay_record_to_dict(record: OverlayRecordModel) -> dict[str, Any]:
         "shape_count": int(record.shape_count or len(record.editable_shapes or [])),
         "metadata": metadata,
         "transform": overlay_transform_to_dict(record.transform),
-        "source_shapes": [
-            vector_shape_to_dict(shape) for shape in list(record.source_shapes or [])
-        ],
+        "source_shapes": serialized_source,
         "editable_shapes": [
             vector_shape_to_dict(shape) for shape in list(record.editable_shapes or [])
         ],
-        "landmark_pairs": [
-            overlay_landmark_pair_to_dict(pair)
-            for pair in list(record.landmark_pairs or [])
-        ],
+        "landmark_pairs": serialized_pairs,
     }
 
 
@@ -275,6 +301,16 @@ def points_bounds_center(points: list[tuple[float, float]]) -> tuple[float, floa
     return ((min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0)
 
 
+def _rotation_matrix_3x3(angle_deg: float) -> np.ndarray:
+    radians = math.radians(float(angle_deg))
+    cos_theta = math.cos(radians)
+    sin_theta = math.sin(radians)
+    return np.array(
+        [[cos_theta, -sin_theta, 0.0], [sin_theta, cos_theta, 0.0], [0.0, 0.0, 1.0]],
+        dtype=float,
+    )
+
+
 def overlay_delta_matrix(
     current: OverlayTransform,
     target: OverlayTransform,
@@ -282,29 +318,46 @@ def overlay_delta_matrix(
     pivot: tuple[float, float] | None = None,
 ) -> np.ndarray:
     pivot_x, pivot_y = pivot if pivot is not None else (0.0, 0.0)
-    delta_tx = float(target.tx) - float(current.tx)
-    delta_ty = float(target.ty) - float(current.ty)
+    vals = (
+        float(pivot_x),
+        float(pivot_y),
+        float(current.tx),
+        float(current.ty),
+        float(current.sx),
+        float(current.sy),
+        float(current.rotation_deg),
+        float(target.tx),
+        float(target.ty),
+        float(target.sx),
+        float(target.sy),
+        float(target.rotation_deg),
+    )
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError("Overlay transform parameters and pivot must be finite")
     if abs(float(current.sx)) < 1e-8 or abs(float(current.sy)) < 1e-8:
         raise ValueError("Current overlay scale must be non-zero")
+    if abs(float(target.sx)) < 1e-8 or abs(float(target.sy)) < 1e-8:
+        raise ValueError("Target overlay scale must be non-zero")
+
+    delta_tx = float(target.tx) - float(current.tx)
+    delta_ty = float(target.ty) - float(current.ty)
     scale_x = float(target.sx) / float(current.sx)
     scale_y = float(target.sy) / float(current.sy)
-    rotation_deg = float(target.rotation_deg) - float(current.rotation_deg)
-    radians = math.radians(rotation_deg)
-    cos_theta = math.cos(radians)
-    sin_theta = math.sin(radians)
 
     translate_to_origin = np.array(
-        [[1.0, 0.0, -pivot_x], [0.0, 1.0, -pivot_y], [0.0, 0.0, 1.0]], dtype=float
+        [[1.0, 0.0, -float(pivot_x)], [0.0, 1.0, -float(pivot_y)], [0.0, 0.0, 1.0]],
+        dtype=float,
     )
     scale_matrix = np.array(
         [[scale_x, 0.0, 0.0], [0.0, scale_y, 0.0], [0.0, 0.0, 1.0]], dtype=float
     )
-    rotation_matrix = np.array(
-        [[cos_theta, -sin_theta, 0.0], [sin_theta, cos_theta, 0.0], [0.0, 0.0, 1.0]],
-        dtype=float,
-    )
+    # Exact non-commutative delta: M_target * M_current^-1 about pivot =
+    # R(theta_target) @ S(sx_t / sx_c, sy_t / sy_c) @ R(-theta_current).
+    unrotate_current = _rotation_matrix_3x3(-float(current.rotation_deg))
+    rotate_target = _rotation_matrix_3x3(float(target.rotation_deg))
     translate_from_origin = np.array(
-        [[1.0, 0.0, pivot_x], [0.0, 1.0, pivot_y], [0.0, 0.0, 1.0]], dtype=float
+        [[1.0, 0.0, float(pivot_x)], [0.0, 1.0, float(pivot_y)], [0.0, 0.0, 1.0]],
+        dtype=float,
     )
     translate_delta = np.array(
         [[1.0, 0.0, delta_tx], [0.0, 1.0, delta_ty], [0.0, 0.0, 1.0]], dtype=float
@@ -312,7 +365,8 @@ def overlay_delta_matrix(
     return (
         translate_delta
         @ translate_from_origin
-        @ rotation_matrix
+        @ rotate_target
         @ scale_matrix
+        @ unrotate_current
         @ translate_to_origin
     )

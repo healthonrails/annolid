@@ -95,8 +95,11 @@ class VectorOverlayMixin:
     def _overlay_records(self) -> list[OverlayRecordModel]:
         if not isinstance(getattr(self, "otherData", None), dict):
             return []
+        raw = self.otherData.get("svg_overlays")
+        if not isinstance(raw, list):
+            return []
         records = []
-        for record in list(self.otherData.get("svg_overlays") or []):
+        for record in list(raw):
             model = overlay_record_from_dict(record)
             if model is not None:
                 records.append(model)
@@ -565,10 +568,46 @@ class VectorOverlayMixin:
         *,
         fit_mode: str = "auto",
         fit_margin: float | None = None,
+        current_transform: OverlayTransform | None = None,
     ) -> None:
         image_size = self._currentOverlayImportImageSize()
         metadata = dict(getattr(result, "metadata", None) or {})
-        shape_bounds = self._shape_bounds(getattr(result, "shapes", []))
+        shapes_list = list(getattr(result, "shapes", []) or [])
+        base_transform = (
+            current_transform if current_transform is not None else OverlayTransform()
+        )
+        has_base_transform = (
+            abs(float(base_transform.tx)) > 1e-9
+            or abs(float(base_transform.ty)) > 1e-9
+            or abs(float(base_transform.sx) - 1.0) > 1e-9
+            or abs(float(base_transform.sy) - 1.0) > 1e-9
+            or abs(float(base_transform.rotation_deg)) > 1e-9
+        )
+        if has_base_transform:
+            inv_matrix = overlay_delta_matrix(
+                base_transform, OverlayTransform(), pivot=(0.0, 0.0)
+            )
+            src_xs: list[float] = []
+            src_ys: list[float] = []
+            for shape in shapes_list:
+                for point in getattr(shape, "points", []) or []:
+                    px = float(point.x())
+                    py = float(point.y())
+                    sx_p = (
+                        inv_matrix[0, 0] * px + inv_matrix[0, 1] * py + inv_matrix[0, 2]
+                    )
+                    sy_p = (
+                        inv_matrix[1, 0] * px + inv_matrix[1, 1] * py + inv_matrix[1, 2]
+                    )
+                    src_xs.append(float(sx_p))
+                    src_ys.append(float(sy_p))
+            shape_bounds = (
+                (min(src_xs), min(src_ys), max(src_xs), max(src_ys))
+                if src_xs and src_ys
+                else None
+            )
+        else:
+            shape_bounds = self._shape_bounds(shapes_list)
         if image_size is None or shape_bounds is None:
             return
         image_width, image_height = image_size
@@ -664,16 +703,24 @@ class VectorOverlayMixin:
             shape_bounds=shape_bounds,
             image_size=image_size,
         )
-        current_transform = dict(metadata.get("transform") or {})
-        target_transform.opacity = float(current_transform.get("opacity", 0.5))
-        target_transform.visible = bool(current_transform.get("visible", True))
-        target_transform.z_order = int(current_transform.get("z_order", 0))
+        current_transform_meta = dict(metadata.get("transform") or {})
+        target_transform.opacity = float(
+            current_transform_meta.get("opacity", base_transform.opacity)
+        )
+        target_transform.visible = bool(
+            current_transform_meta.get("visible", base_transform.visible)
+        )
+        target_transform.z_order = int(
+            current_transform_meta.get("z_order", base_transform.z_order)
+        )
         affine_delta = overlay_delta_matrix(
-            OverlayTransform(),
+            base_transform,
             target_transform,
             pivot=(0.0, 0.0),
         )
-        for shape in list(getattr(result, "shapes", []) or []):
+        if np.allclose(affine_delta, np.eye(3, dtype=float), atol=1e-9):
+            return
+        for shape in shapes_list:
             apply_affine_to_shape_points(shape, affine_delta)
             other = dict(getattr(shape, "other_data", {}) or {})
             other["overlay_document_transform"] = overlay_transform_to_dict(
@@ -683,6 +730,7 @@ class VectorOverlayMixin:
         if isinstance(getattr(result, "metadata", None), dict):
             result.metadata["transform"] = overlay_transform_to_dict(target_transform)
             result.metadata["initial_fit_to_image"] = True
+            result.metadata.pop("manual_transform_applied", None)
             result.metadata["initial_fit_bounds"] = (
                 "document" if fit_bounds == document_bounds else "shape"
             )
@@ -972,18 +1020,10 @@ class VectorOverlayMixin:
                         "landmarks_visible", True
                     )
                 )
-            pair_id_order = [
-                str(pair.pair_id or "")
-                for pair in list(getattr(record_model, "landmark_pairs", []) or [])
-            ]
-            for pair_index, (src, dst, key) in enumerate(
-                self._collect_overlay_landmark_pairs(overlay_layer.id)
+            for pair_index, (explicit_pair_id, src, dst, key) in enumerate(
+                self._collect_overlay_landmark_pairs_with_ids(overlay_layer.id)
             ):
-                pair_id = (
-                    pair_id_order[pair_index]
-                    if pair_index < len(pair_id_order) and pair_id_order[pair_index]
-                    else f"{overlay_layer.id}:{pair_index}"
-                )
+                pair_id = explicit_pair_id or f"{overlay_layer.id}:{pair_index}"
                 pairs.append(
                     LandmarkPair(
                         pair_id=pair_id,
@@ -1132,9 +1172,11 @@ class VectorOverlayMixin:
         group_id = getattr(shape, "group_id", None)
         return (label, "" if group_id in (None, "") else str(group_id))
 
-    def _collect_overlay_landmark_pairs(
+    def _collect_overlay_landmark_pairs_with_ids(
         self, overlay_id: str
-    ) -> list[tuple[tuple[float, float], tuple[float, float], tuple[str, str]]]:
+    ) -> list[
+        tuple[str | None, tuple[float, float], tuple[float, float], tuple[str, str]]
+    ]:
         explicit_pairs = []
         explicit_overlay = {}
         explicit_image = {}
@@ -1179,21 +1221,33 @@ class VectorOverlayMixin:
             image_entry = explicit_image.get(pair_id)
             if image_entry is None:
                 continue
-            explicit_pairs.append((src, image_entry[0], key))
+            explicit_pairs.append((pair_id, src, image_entry[0], key))
 
         pairs = []
         for key, src in overlay_points.items():
             dst = image_points.get(key)
             if dst is None:
                 continue
-            pairs.append((src, dst, key))
+            pairs.append((None, src, dst, key))
         return explicit_pairs + pairs
+
+    def _collect_overlay_landmark_pairs(
+        self, overlay_id: str
+    ) -> list[tuple[tuple[float, float], tuple[float, float], tuple[str, str]]]:
+        return [
+            (src, dst, key)
+            for _pair_id, src, dst, key in self._collect_overlay_landmark_pairs_with_ids(
+                overlay_id
+            )
+        ]
 
     def _overlay_record(self, overlay_id: str) -> tuple[int, dict] | tuple[None, None]:
         if not isinstance(getattr(self, "otherData", None), dict):
             return None, None
-        overlays = list(self.otherData.get("svg_overlays") or [])
-        for idx, overlay in enumerate(overlays):
+        raw = self.otherData.get("svg_overlays")
+        if not isinstance(raw, list):
+            return None, None
+        for idx, overlay in enumerate(raw):
             if str((overlay or {}).get("id") or "") == str(overlay_id):
                 return idx, dict(overlay or {})
         return None, None
@@ -1258,6 +1312,7 @@ class VectorOverlayMixin:
         visible: bool | None = None,
         z_order: int | None = None,
         refresh_dock: bool = True,
+        pivot: tuple[float, float] | None = None,
     ) -> bool:
         return _vector_overlay_dock_controller_for(self).set_overlay_transform(
             overlay_id,
@@ -1270,6 +1325,7 @@ class VectorOverlayMixin:
             visible=visible,
             z_order=z_order,
             refresh_dock=refresh_dock,
+            pivot=pivot,
         )
 
     def alignVectorOverlayFromLandmarks(self, overlay_id: str) -> int:

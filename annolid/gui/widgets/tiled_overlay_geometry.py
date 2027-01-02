@@ -10,19 +10,24 @@ from typing import Any, Iterable, Sequence
 
 from qtpy import QtCore, QtGui
 
+from annolid.gui.polygon_tools import is_collapsed_polygon
+from annolid.utils.coerce import safe_float, safe_int
+
 RASTER_OVERLAY_ARROW_HANDLES = frozenset(
     {"left", "right", "top", "bottom", "nw", "ne", "sw", "se", "rotate"}
 )
 
 
 def opt_float(mapping: dict, key: str, default: float) -> float:
-    raw = mapping.get(key)
-    return float(default) if raw is None else float(raw)
+    raw = mapping.get(key) if isinstance(mapping, dict) else None
+    val = safe_float(raw, default=float(default))
+    return float(default) if val is None else float(val)
 
 
 def opt_int(mapping: dict, key: str, default: int) -> int:
-    raw = mapping.get(key)
-    return int(default) if raw is None else int(raw)
+    raw = mapping.get(key) if isinstance(mapping, dict) else None
+    val = safe_int(raw, default=int(default))
+    return int(default) if val is None else int(val)
 
 
 @dataclass(frozen=True)
@@ -69,12 +74,14 @@ class TileCache:
 
 
 def normalize_angle_deg(value: float) -> float:
-    angle = float(value)
-    while angle > 180.0:
-        angle -= 360.0
-    while angle <= -180.0:
-        angle += 360.0
-    return angle
+    try:
+        angle = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(angle):
+        return 0.0
+    wrapped = ((angle + 180.0) % 360.0) - 180.0
+    return 180.0 if wrapped <= -180.0 else wrapped
 
 
 def rotation_angle_deg(*, center: QtCore.QPointF, target: QtCore.QPointF) -> float:
@@ -275,9 +282,26 @@ def compute_raster_overlay_arrow_drag_transform(
     full_h = max(1.0, float(content_size[1] or 1))
     tx0 = float(start_tx)
     ty0 = float(start_ty)
-    sx0 = max(min_scale, float(start_sx))
-    sy0 = max(min_scale, float(start_sy))
+    sx0_raw = float(start_sx)
+    sy0_raw = float(start_sy)
     rot0 = float(start_rotation_deg)
+    if not all(
+        math.isfinite(v)
+        for v in (
+            tx0,
+            ty0,
+            sx0_raw,
+            sy0_raw,
+            rot0,
+            float(start_pos.x()),
+            float(start_pos.y()),
+            float(scene_pos.x()),
+            float(scene_pos.y()),
+        )
+    ):
+        return None
+    sx0 = max(min_scale, sx0_raw)
+    sy0 = max(min_scale, sy0_raw)
     next_tx = tx0
     next_ty = ty0
     next_sx = sx0
@@ -291,8 +315,31 @@ def compute_raster_overlay_arrow_drag_transform(
             ty0 + ((full_h * sy0) * 0.5),
         )
         if next_start_angle is None:
+            if (
+                math.hypot(
+                    float(start_pos.x()) - float(center.x()),
+                    float(start_pos.y()) - float(center.y()),
+                )
+                <= 1e-9
+            ):
+                return (next_tx, next_ty, next_sx, next_sy, next_rotation, None)
             next_start_angle = float(
                 rotation_angle_deg(center=center, target=start_pos)
+            )
+        if (
+            math.hypot(
+                float(scene_pos.x()) - float(center.x()),
+                float(scene_pos.y()) - float(center.y()),
+            )
+            <= 1e-9
+        ):
+            return (
+                next_tx,
+                next_ty,
+                next_sx,
+                next_sy,
+                next_rotation,
+                next_start_angle,
             )
         current_angle = rotation_angle_deg(center=center, target=scene_pos)
         delta_angle = normalize_angle_deg(current_angle - float(next_start_angle))
@@ -338,9 +385,10 @@ def compute_raster_overlay_arrow_drag_transform(
             (proj_y / start_height) if is_south else (-proj_y / start_height)
         )
         ratio = ratio_x if abs(ratio_x - 1.0) >= abs(ratio_y - 1.0) else ratio_y
-        ratio = max(min_scale, ratio)
-        next_sx = sx0 * ratio
-        next_sy = sy0 * ratio
+        min_ratio = max(min_scale / sx0, min_scale / sy0)
+        ratio = max(min_ratio, ratio)
+        next_sx = max(min_scale, sx0 * ratio)
+        next_sy = max(min_scale, sy0 * ratio)
 
     anchor_map = {
         "left": (full_w, full_h * 0.5),
@@ -427,19 +475,44 @@ def visible_tile_keys_for_rect(
     rotation_deg: float = 0.0,
 ) -> list[TileKey]:
     level_w, level_h = int(level_size[0]), int(level_size[1])
-    if level_w <= 0 or level_h <= 0:
+    tile_sz = int(tile_size)
+    if level_w <= 0 or level_h <= 0 or tile_sz <= 0 or scene_rect.isEmpty():
+        return []
+    f_tx, f_ty, f_sx, f_sy, f_rot = (
+        float(tx),
+        float(ty),
+        float(sx),
+        float(sy),
+        float(rotation_deg),
+    )
+    if not all(
+        math.isfinite(v)
+        for v in (
+            f_tx,
+            f_ty,
+            f_sx,
+            f_sy,
+            f_rot,
+            float(scene_rect.left()),
+            float(scene_rect.top()),
+            float(scene_rect.right()),
+            float(scene_rect.bottom()),
+        )
+    ):
+        return []
+    if f_sx <= 0.0 or f_sy <= 0.0:
         return []
     m11, m12, m21, m22, t_x, t_y = overlay_level_affine_components(
         content_size=content_size,
         level_size=(level_w, level_h),
-        tx=tx,
-        ty=ty,
-        sx=max(1e-12, float(sx)),
-        sy=max(1e-12, float(sy)),
-        rotation_deg=rotation_deg,
+        tx=f_tx,
+        ty=f_ty,
+        sx=f_sx,
+        sy=f_sy,
+        rotation_deg=f_rot,
     )
     det = (m11 * m22) - (m12 * m21)
-    if abs(det) < 1e-12:
+    if not math.isfinite(det) or abs(det) < 1e-18:
         return []
     inv11 = m22 / det
     inv12 = -m12 / det
@@ -460,14 +533,16 @@ def visible_tile_keys_for_rect(
         ys.append((inv12 * qx) + (inv22 * qy))
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
+    if not all(math.isfinite(v) for v in (min_x, max_x, min_y, max_y)):
+        return []
     if max_x < 0.0 or max_y < 0.0 or min_x >= float(level_w) or min_y >= float(level_h):
         return []
-    max_tx = max(0, (level_w - 1) // tile_size)
-    max_ty = max(0, (level_h - 1) // tile_size)
-    left = max(0, int(math.floor(min_x / tile_size)))
-    top = max(0, int(math.floor(min_y / tile_size)))
-    right = min(max_tx, int(math.floor(max_x / tile_size)))
-    bottom = min(max_ty, int(math.floor(max_y / tile_size)))
+    max_tx = max(0, (level_w - 1) // tile_sz)
+    max_ty = max(0, (level_h - 1) // tile_sz)
+    left = max(0, int(math.floor(min_x / tile_sz)))
+    top = max(0, int(math.floor(min_y / tile_sz)))
+    right = min(max_tx, int(math.floor(max_x / tile_sz)))
+    bottom = min(max_ty, int(math.floor(max_y / tile_sz)))
     if right < left or bottom < top:
         return []
     return [
@@ -562,6 +637,8 @@ def select_pyramid_level(
         return 0
     scale = float(effective_scale)
     if level_downsamples is None:
+        if not math.isfinite(scale) or scale <= 0.0:
+            return levels - 1
         level = 0
         while level + 1 < levels and scale < 0.5:
             level += 1
@@ -600,37 +677,52 @@ def label_scene_to_level0(
     level0_w, level0_h = int(level0_size[0]), int(level0_size[1])
     if level0_w <= 0 or level0_h <= 0:
         return None
-    content_w = float(content_size[0])
-    content_h = float(content_size[1])
+    px = float(scene_pos.x())
+    py = float(scene_pos.y())
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return None
     mapping = transform if isinstance(transform, dict) else {}
     sx = max(1e-6, opt_float(mapping, "sx", 1.0))
     sy = max(1e-6, opt_float(mapping, "sy", 1.0))
     tx = opt_float(mapping, "tx", 0.0)
     ty = opt_float(mapping, "ty", 0.0)
-    normalized_x = (float(scene_pos.x()) - tx) / sx
-    normalized_y = (float(scene_pos.y()) - ty) / sy
-    if (
-        normalized_x < 0.0
-        or normalized_y < 0.0
-        or normalized_x >= content_w
-        or normalized_y >= content_h
-    ):
+    rotation_deg = opt_float(mapping, "rotation_deg", 0.0)
+    m11, m12, m21, m22, t_x, t_y = overlay_level_affine_components(
+        content_size=content_size,
+        level_size=(level0_w, level0_h),
+        tx=tx,
+        ty=ty,
+        sx=sx,
+        sy=sy,
+        rotation_deg=rotation_deg,
+    )
+    det = (m11 * m22) - (m12 * m21)
+    if not math.isfinite(det) or abs(det) < 1e-18:
         return None
-    x = int(math.floor((normalized_x / content_w) * float(level0_w)))
-    y = int(math.floor((normalized_y / content_h) * float(level0_h)))
-    x = min(max(x, 0), max(0, level0_w - 1))
-    y = min(max(y, 0), max(0, level0_h - 1))
+    qx = px - t_x
+    qy = py - t_y
+    lx = ((m22 * qx) - (m21 * qy)) / det
+    ly = ((-m12 * qx) + (m11 * qy)) / det
+    if not (math.isfinite(lx) and math.isfinite(ly)):
+        return None
+    if lx < 0.0 or ly < 0.0 or lx >= float(level0_w) or ly >= float(level0_h):
+        return None
+    x = min(max(int(math.floor(lx)), 0), max(0, level0_w - 1))
+    y = min(max(int(math.floor(ly)), 0), max(0, level0_h - 1))
     return x, y
 
 
 def is_editable_shape(shape: Any) -> bool:
-    other = dict(getattr(shape, "other_data", {}) or {})
-    if not getattr(shape, "visible", True) or not bool(
-        other.get("overlay_visible", True)
-    ):
+    if is_collapsed_polygon(shape):
         return False
-    if bool(other.get("overlay_locked", False)):
+    other = getattr(shape, "other_data", None)
+    if not getattr(shape, "visible", True):
         return False
+    if isinstance(other, dict):
+        if not bool(other.get("overlay_visible", True)):
+            return False
+        if bool(other.get("overlay_locked", False)):
+            return False
     if hasattr(shape, "is_locked") and shape.is_locked():
         return False
     if str(getattr(shape, "shape_type", "") or "").lower() == "mask":
@@ -639,16 +731,35 @@ def is_editable_shape(shape: Any) -> bool:
 
 
 def is_selectable_shape(shape: Any) -> bool:
-    other = dict(getattr(shape, "other_data", {}) or {})
-    if not getattr(shape, "visible", True) or not bool(
-        other.get("overlay_visible", True)
-    ):
+    if is_collapsed_polygon(shape):
         return False
-    if bool(other.get("overlay_locked", False)):
+    other = getattr(shape, "other_data", None)
+    if not getattr(shape, "visible", True):
+        return False
+    if isinstance(other, dict) and not bool(other.get("overlay_visible", True)):
         return False
     if str(getattr(shape, "shape_type", "") or "").lower() == "mask":
         return False
     return bool(getattr(shape, "points", []) or [])
+
+
+def _point_outside_shape_aabb(
+    shape: Any, scene_pos: QtCore.QPointF, margin: float
+) -> bool:
+    try:
+        rect = shape.boundingRect()
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+    if rect is None or not rect.isValid():
+        return False
+    px = float(scene_pos.x())
+    py = float(scene_pos.y())
+    return (
+        px < rect.left() - margin
+        or px > rect.right() + margin
+        or py < rect.top() - margin
+        or py > rect.bottom() + margin
+    )
 
 
 def compute_shape_hit_epsilon(*, content_size: tuple[int, int], scale: float) -> float:
@@ -662,6 +773,35 @@ def compute_shape_hit_epsilon(*, content_size: tuple[int, int], scale: float) ->
     return max(4.0, (point_pixels * 0.95) / clamped_scale)
 
 
+def _nearest_open_edge(
+    shape: Any, scene_pos: QtCore.QPointF, epsilon: float
+) -> int | None:
+    points = getattr(shape, "points", None) or []
+    if len(points) < 2:
+        return None
+    px = float(scene_pos.x())
+    py = float(scene_pos.y())
+    min_dist = float("inf")
+    best_idx: int | None = None
+    for idx in range(1, len(points)):
+        x1 = float(points[idx - 1].x())
+        y1 = float(points[idx - 1].y())
+        x2 = float(points[idx].x())
+        y2 = float(points[idx].y())
+        dx = x2 - x1
+        dy = y2 - y1
+        seg_len_sq = (dx * dx) + (dy * dy)
+        if seg_len_sq <= 1e-12:
+            dist = math.hypot(px - x1, py - y1)
+        else:
+            t = max(0.0, min(1.0, (((px - x1) * dx) + ((py - y1) * dy)) / seg_len_sq))
+            dist = math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+        if dist <= epsilon and dist < min_dist:
+            min_dist = dist
+            best_idx = idx
+    return best_idx
+
+
 def hit_test_shapes(
     shapes: Iterable[Any],
     scene_pos: QtCore.QPointF,
@@ -670,8 +810,11 @@ def hit_test_shapes(
     scale: float,
 ) -> tuple[Any, int | None, str | None]:
     epsilon = compute_shape_hit_epsilon(content_size=content_size, scale=scale)
-    for shape in reversed(list(shapes or [])):
+    shapes_seq = shapes if isinstance(shapes, (list, tuple)) else list(shapes or [])
+    for shape in reversed(shapes_seq):
         if not is_selectable_shape(shape):
+            continue
+        if _point_outside_shape_aabb(shape, scene_pos, epsilon):
             continue
         is_locked = hasattr(shape, "is_locked") and shape.is_locked()
         vertex_index = None
@@ -685,36 +828,29 @@ def hit_test_shapes(
             return shape, vertex_index, "vertex"
         shape_type = str(getattr(shape, "shape_type", "") or "").lower()
         if shape_type == "point":
-            point = shape.points[0]
-            distance = QtCore.QLineF(scene_pos, point).length()
-            if distance <= epsilon:
-                if is_locked:
-                    return shape, None, "locked_shape"
-                return shape, 0, "shape"
-        elif shape_type in {"line", "linestrip"}:
-            try:
-                edge = shape.nearestEdge(scene_pos, epsilon)
-            except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
-                edge = None
-            if (
-                edge is not None
-                and not is_locked
-                and bool(getattr(shape, "canAddPoint", lambda: False)())
-            ):
+            continue
+        can_add = bool(getattr(shape, "canAddPoint", lambda: False)())
+        if shape_type in {"line", "linestrip"}:
+            # Open line/linestrip has no closing segment from last point back to point 0.
+            edge = _nearest_open_edge(shape, scene_pos, epsilon)
+            if edge is not None and not is_locked and can_add:
                 return shape, edge, "edge"
             if edge is not None:
                 return shape, None, ("locked_shape" if is_locked else "shape")
         else:
-            try:
-                edge = shape.nearestEdge(scene_pos, epsilon)
-            except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
-                edge = None
-            if (
-                edge is not None
-                and not is_locked
-                and bool(getattr(shape, "canAddPoint", lambda: False)())
-            ):
-                return shape, edge, "edge"
+            if can_add and not is_locked:
+                try:
+                    edge = shape.nearestEdge(scene_pos, epsilon)
+                except (
+                    AttributeError,
+                    IndexError,
+                    RuntimeError,
+                    TypeError,
+                    ValueError,
+                ):
+                    edge = None
+                if edge is not None:
+                    return shape, edge, "edge"
             try:
                 contains = bool(shape.containsPoint(scene_pos))
             except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
@@ -736,12 +872,15 @@ def nearest_shape_vertex(
     threshold = float(epsilon) / clamped_scale
     best_point: QtCore.QPointF | None = None
     best_distance: float | None = None
-    for shape in reversed(list(shapes or [])):
+    shapes_seq = shapes if isinstance(shapes, (list, tuple)) else list(shapes or [])
+    for shape in reversed(shapes_seq):
         if shape is exclude_shape:
             continue
         if not is_editable_shape(shape):
             continue
-        points = list(getattr(shape, "points", []) or [])
+        if _point_outside_shape_aabb(shape, scene_pos, threshold):
+            continue
+        points = getattr(shape, "points", None)
         if not points:
             continue
         try:
@@ -784,7 +923,9 @@ def clamp_move_delta_to_scene(
 ) -> QtCore.QPointF | None:
     dx = float(delta.x())
     dy = float(delta.y())
-    if not allow_outside:
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        return None
+    if not allow_outside and not scene_rect.isNull():
         left = None
         top = None
         right = None
@@ -799,14 +940,16 @@ def clamp_move_delta_to_scene(
             bottom = rect.bottom() if bottom is None else max(bottom, rect.bottom())
         if left is None:
             return None
-        if left + dx < scene_rect.left():
-            dx += scene_rect.left() - (left + dx)
-        if right + dx > scene_rect.right():
-            dx -= (right + dx) - scene_rect.right()
-        if top + dy < scene_rect.top():
-            dy += scene_rect.top() - (top + dy)
-        if bottom + dy > scene_rect.bottom():
-            dy -= (bottom + dy) - scene_rect.bottom()
+        if (right - left) <= scene_rect.width():
+            if left + dx < scene_rect.left():
+                dx += scene_rect.left() - (left + dx)
+            if right + dx > scene_rect.right():
+                dx -= (right + dx) - scene_rect.right()
+        if (bottom - top) <= scene_rect.height():
+            if top + dy < scene_rect.top():
+                dy += scene_rect.top() - (top + dy)
+            if bottom + dy > scene_rect.bottom():
+                dy -= (bottom + dy) - scene_rect.bottom()
     bounded = QtCore.QPointF(dx, dy)
     if abs(bounded.x()) < 1e-8 and abs(bounded.y()) < 1e-8:
         return None

@@ -356,6 +356,34 @@ class AnnolidWindowBase(
         if hasattr(self, "importDirImages"):
             self.importDirImages(directory, load=True)
 
+    @staticmethod
+    def _close_large_image_backend_safely(backend) -> None:
+        if backend is None:
+            return
+        close_fn = getattr(backend, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logger.debug("Failed closing large-image backend cleanly: %s", exc)
+
+    def _restore_large_image_overlays_after_reload(self) -> None:
+        for method_name in (
+            "_restoreLabelImageOverlayFromState",
+            "_restoreBaseRasterImageVisibilityFromState",
+            "_restoreRasterImageLayersFromState",
+        ):
+            fn = getattr(self, method_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed running %s after large-image reload: %s",
+                        method_name,
+                        exc,
+                    )
+
     def _activate_tiled_image_view(
         self,
         image_path: Path,
@@ -370,14 +398,16 @@ class AnnolidWindowBase(
             self, "large_image_view"
         ):
             return False
-        self.large_image_backend = (
-            backend if backend is not None else open_large_image(image_path)
-        )
+        previous_backend = getattr(self, "large_image_backend", None)
+        new_backend = backend if backend is not None else open_large_image(image_path)
+        self.large_image_backend = new_backend
         self.large_image_view.set_backend(
             self.large_image_backend,
             initial_thumbnail=preview_image,
             initial_content_size=content_size,
         )
+        if previous_backend is not None and previous_backend is not new_backend:
+            self._close_large_image_backend_safely(previous_backend)
         if hasattr(self, "_viewer_stack") and self._viewer_stack is not None:
             self._viewer_stack.setCurrentWidget(self.large_image_view)
         self._active_image_view = "tiled"
@@ -456,6 +486,7 @@ class AnnolidWindowBase(
 
     def _clear_large_image_stack_navigation(self) -> None:
         stack_annotation_dir = self._large_image_stack_annotation_dir()
+        self._large_image_seekbar_drag_active = False
         if not self._has_large_image_page_navigation():
             if getattr(self, "_play_button_owner", "") == "large_image_stack":
                 play_button = getattr(self, "playButton", None)
@@ -474,15 +505,22 @@ class AnnolidWindowBase(
             ) == str(stack_annotation_dir):
                 self.annotation_dir = None
             return
-        seekbar = getattr(self, "seekbar", None)
-        if seekbar is not None:
-            try:
-                self.statusBar().removeWidget(seekbar)
-            except (AttributeError, RuntimeError) as exc:
-                logger.debug(
-                    "Failed removing large-image seekbar from statusBar: %s", exc
-                )
-        self.seekbar = None
+        for attr in ("seekbar", "frameJumpLabel", "frameJumpInput"):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                try:
+                    self.statusBar().removeWidget(widget)
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed removing large-image %s from statusBar: %s",
+                        attr,
+                        exc,
+                    )
+                try:
+                    widget.deleteLater()
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed scheduling deletion for %s: %s", attr, exc)
+                setattr(self, attr, None)
         if getattr(self, "_play_button_owner", "") == "large_image_stack":
             play_button = getattr(self, "playButton", None)
             if play_button is not None:
@@ -492,6 +530,10 @@ class AnnolidWindowBase(
                     logger.debug(
                         "Failed removing stack play button from statusBar: %s", exc
                     )
+                try:
+                    play_button.deleteLater()
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed scheduling deletion for playButton: %s", exc)
             self.playButton = None
             self._play_button_owner = None
         self._seekbar_owner = None
@@ -903,7 +945,12 @@ class AnnolidWindowBase(
         retire_thread(thread, worker, bridge=bridge, wait_ms=wait_ms)
 
     def _finishLargeImageOptimization(self, result) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         progress = getattr(self, "_large_image_opt_progress", None)
+        thread = getattr(self, "_large_image_opt_thread", None)
+        worker = getattr(self, "_large_image_opt_worker", None)
+        bridge = getattr(self, "_large_image_opt_bridge", None)
         source_path = getattr(self, "_large_image_opt_source_path", None)
         try:
             if progress is not None:
@@ -915,6 +962,8 @@ class AnnolidWindowBase(
         self._large_image_opt_worker = None
         self._large_image_opt_bridge = None
         self._large_image_opt_source_path = None
+        if thread is not None or worker is not None or bridge is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=200)
 
         if isinstance(result, Exception):
             if hasattr(self, "errorMessage"):
@@ -926,6 +975,22 @@ class AnnolidWindowBase(
             return
         if source_path is None:
             return
+        current_path_str = str(getattr(self, "imagePath", "") or "").strip()
+        if current_path_str:
+            try:
+                same_image = (
+                    Path(current_path_str).expanduser().resolve()
+                    == Path(source_path).expanduser().resolve()
+                )
+            except OSError:
+                same_image = current_path_str == str(source_path)
+            if not same_image:
+                logger.debug(
+                    "Skipping stale large-image optimization result for %s (current=%s)",
+                    source_path,
+                    current_path_str,
+                )
+                return
         self._applyOptimizedLargeImageCache(source_path, Path(str(result)))
 
     def _applyOptimizedLargeImageCache(
@@ -942,6 +1007,7 @@ class AnnolidWindowBase(
             self._activate_tiled_image_view(source_path, backend=backend)
             if hasattr(self, "large_image_view"):
                 self.large_image_view.set_shapes(getattr(self.canvas, "shapes", []))
+            self._restore_large_image_overlays_after_reload()
         except Exception as exc:
             logger.debug(
                 "Failed activating optimized large-image cache %s: %s", cache_path, exc
@@ -977,6 +1043,7 @@ class AnnolidWindowBase(
             self._activate_tiled_image_view(source_path, backend=backend)
             if hasattr(self, "large_image_view"):
                 self.large_image_view.set_shapes(getattr(self.canvas, "shapes", []))
+            self._restore_large_image_overlays_after_reload()
         except Exception as exc:
             logger.warning(
                 "Failed to reload large image source after cache cleanup: %s", exc
@@ -1118,12 +1185,16 @@ class AnnolidWindowBase(
     ) -> None:
         if not hasattr(self, "canvas") or self.canvas is None:
             return
+        previous_backend = None
         if clear_large_image_view:
+            previous_backend = getattr(self, "large_image_backend", None)
             self.large_image_backend = None
         self._active_image_view = "canvas"
         self.canvas.setEnabled(True)
         if clear_large_image_view and hasattr(self, "large_image_view"):
             self.large_image_view.clear()
+        if previous_backend is not None:
+            self._close_large_image_backend_safely(previous_backend)
         if hasattr(self, "_viewer_stack") and self._viewer_stack is not None:
             self._viewer_stack.setCurrentWidget(self.canvas)
         pixmap = QtGui.QPixmap.fromImage(image)
@@ -1138,12 +1209,12 @@ class AnnolidWindowBase(
         image = getattr(self, "image", None)
         if image is None or image.isNull():
             return False
+        self._large_image_surface_reason = str(reason or self.tr("editing"))
         self._activate_canvas_image_view(
             image,
             preserve_shapes=True,
             clear_large_image_view=False,
         )
-        self._large_image_surface_reason = str(reason or self.tr("editing"))
         if hasattr(self.canvas, "setEditing"):
             self.canvas.setEditing(True)
         return True
@@ -1467,6 +1538,9 @@ class AnnolidWindowBase(
             phase_started = perf_counter()
             if hasattr(self, "labelList"):
                 self.labelList.clear()
+            uniq_list = getattr(self, "uniqLabelList", None)
+            if uniq_list is not None and callable(getattr(uniq_list, "clear", None)):
+                uniq_list.clear()
             self.canvas.shapes = []
             self.canvas.selectedShapes = []
             if hasattr(self.canvas, "selectedShapesCopy"):
@@ -1485,6 +1559,14 @@ class AnnolidWindowBase(
                 self.canvas.update()
             if hasattr(self, "_sync_undo_redo_actions"):
                 self._sync_undo_redo_actions()
+            refresh_vector_dock = getattr(self, "_refreshVectorOverlayDock", None)
+            if callable(refresh_vector_dock):
+                try:
+                    refresh_vector_dock()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed refreshing vector overlay dock on empty shapes: %s", exc
+                    )
             return (perf_counter() - phase_started) * 1000.0
         return 0.0
 

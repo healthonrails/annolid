@@ -562,6 +562,11 @@ class CanvasEnrichmentController(WindowControllerBase):
             return
         if getattr(win, "_last_rendered_frame_number", None) != int(frame_number):
             return
+        current_filename = str(getattr(win, "filename", "") or "")
+        if current_filename and current_filename != str(filename):
+            return
+        if str(getattr(win, "_active_image_view", "canvas") or "canvas") != "canvas":
+            return
         self._win_method("_run_frame_enrichment", self.run_frame_enrichment)(
             frame_number=int(frame_number),
             filename=filename,
@@ -909,6 +914,16 @@ class CanvasEnrichmentController(WindowControllerBase):
                 self._tr("Open an image or video frame first."),
             )
             return
+        if str(getattr(win, "_active_image_view", "canvas") or "canvas") == "tiled":
+            QtWidgets.QMessageBox.information(
+                parent_widget,
+                self._tr("Brightness/Contrast"),
+                self._tr(
+                    "Interactive brightness/contrast preview is available in Canvas mode. "
+                    "Switch to Canvas Preview to adjust display brightness or contrast."
+                ),
+            )
+            return
 
         original_image = QtGui.QImage(image)
         original_data = getattr(win, "imageData", None)
@@ -968,6 +983,19 @@ class CanvasEnrichmentController(WindowControllerBase):
             self.apply_brightness_contrast_qimage,
         )
 
+        def _load_canvas_pixmap_preserving_shapes(qimg: QtGui.QImage) -> None:
+            canvas = getattr(win, "canvas", None)
+            load_pixmap = (
+                getattr(canvas, "loadPixmap", None) if canvas is not None else None
+            )
+            if not callable(load_pixmap):
+                return
+            pixmap = QtGui.QPixmap.fromImage(qimg)
+            try:
+                load_pixmap(pixmap, clear_shapes=False)
+            except TypeError:
+                load_pixmap(pixmap)
+
         def _apply_preview(brightness: int, contrast: int) -> None:
             adjusted = apply_qimage_fn(original_image, brightness, contrast)
             if adjusted is None or adjusted.isNull():
@@ -975,12 +1003,14 @@ class CanvasEnrichmentController(WindowControllerBase):
             # Keep self.image and self.imageData intact so brightness/contrast
             # remains a non-destructive display adjustment and never corrupts
             # saved training frames or compounds on subsequent dialog opens.
-            canvas = getattr(win, "canvas", None)
-            if canvas is not None and callable(getattr(canvas, "loadPixmap", None)):
-                canvas.loadPixmap(QtGui.QPixmap.fromImage(adjusted))
-            paint_canvas = getattr(win, "paintCanvas", None)
-            if callable(paint_canvas):
-                paint_canvas()
+            if (
+                str(getattr(win, "_active_image_view", "canvas") or "canvas")
+                == "canvas"
+            ):
+                _load_canvas_pixmap_preserving_shapes(adjusted)
+                paint_canvas = getattr(win, "paintCanvas", None)
+                if callable(paint_canvas):
+                    paint_canvas()
 
         def _on_change() -> None:
             b = int(brightness_slider.value())
@@ -1017,12 +1047,14 @@ class CanvasEnrichmentController(WindowControllerBase):
         else:
             win.image = original_image
             win.imageData = original_data
-            canvas = getattr(win, "canvas", None)
-            if canvas is not None and callable(getattr(canvas, "loadPixmap", None)):
-                canvas.loadPixmap(QtGui.QPixmap.fromImage(original_image))
-            paint_canvas = getattr(win, "paintCanvas", None)
-            if callable(paint_canvas):
-                paint_canvas()
+            if (
+                str(getattr(win, "_active_image_view", "canvas") or "canvas")
+                == "canvas"
+            ):
+                _load_canvas_pixmap_preserving_shapes(original_image)
+                paint_canvas = getattr(win, "paintCanvas", None)
+                if callable(paint_canvas):
+                    paint_canvas()
 
     @staticmethod
     def apply_brightness_contrast_qimage(

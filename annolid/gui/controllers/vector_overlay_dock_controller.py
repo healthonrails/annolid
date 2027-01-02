@@ -195,17 +195,32 @@ class VectorOverlayDockController(WindowControllerBase):
         )
 
     def reset_from_dock(self, overlay_id: str) -> None:
-        self._win_method("setVectorOverlayTransform", self.set_overlay_transform)(
-            overlay_id,
-            tx=0.0,
-            ty=0.0,
-            sx=1.0,
-            sy=1.0,
-            rotation_deg=0.0,
-            opacity=0.5,
-            visible=True,
-            z_order=0,
+        win = self._window
+        _idx, record = win._overlay_record_model(overlay_id)
+        metadata = dict(getattr(record, "metadata", None) or {}) if record else {}
+        use_origin_pivot = bool(metadata.get("initial_fit_to_image")) and not bool(
+            metadata.get("manual_transform_applied")
         )
+        kwargs: dict[str, Any] = {
+            "tx": 0.0,
+            "ty": 0.0,
+            "sx": 1.0,
+            "sy": 1.0,
+            "rotation_deg": 0.0,
+            "opacity": 0.5,
+            "visible": True,
+            "z_order": 0,
+        }
+        if use_origin_pivot:
+            kwargs["pivot"] = (0.0, 0.0)
+        set_fn = self._win_method(
+            "setVectorOverlayTransform", self.set_overlay_transform
+        )
+        try:
+            set_fn(overlay_id, **kwargs)
+        except TypeError:
+            kwargs.pop("pivot", None)
+            set_fn(overlay_id, **kwargs)
 
     def align_from_dock(self, overlay_id: str) -> None:
         win = self._window
@@ -280,10 +295,28 @@ class VectorOverlayDockController(WindowControllerBase):
             ]
             for shape in overlay_shapes
         ]
+        canvas = getattr(win, "canvas", None)
+        stored_backup = False
+        if canvas is not None and callable(getattr(canvas, "storeShapes", None)):
+            try:
+                canvas.storeShapes()
+                stored_backup = True
+            except Exception as exc:
+                logger.debug(
+                    "Failed storing undo snapshot before overlay refit: %s", exc
+                )
         metadata = dict(record.metadata or {})
         metadata.setdefault("source_kind", str(record.source_kind or "svg"))
         result = SimpleNamespace(shapes=overlay_shapes, metadata=metadata)
-        win._fitImportedOverlayToImage(result, fit_mode=mode, fit_margin=margin)
+        try:
+            win._fitImportedOverlayToImage(
+                result,
+                fit_mode=mode,
+                fit_margin=margin,
+                current_transform=record.transform,
+            )
+        except TypeError:
+            win._fitImportedOverlayToImage(result, fit_mode=mode, fit_margin=margin)
         snapshot_after = [
             [
                 (float(point.x()), float(point.y()))
@@ -293,6 +326,13 @@ class VectorOverlayDockController(WindowControllerBase):
         ]
         changed = snapshot_before != snapshot_after
         if not changed:
+            if (
+                stored_backup
+                and canvas is not None
+                and isinstance(getattr(canvas, "shapesBackups", None), list)
+                and len(canvas.shapesBackups) > 1
+            ):
+                canvas.shapesBackups.pop()
             return False
         records = win._overlay_records()
         updated = record
@@ -611,10 +651,11 @@ class VectorOverlayDockController(WindowControllerBase):
         win = self._window
         if not isinstance(getattr(win, "otherData", None), dict):
             return 0
-        overlays = list(win.otherData.get("svg_overlays") or [])
-        if not overlays:
+        raw_overlays = win.otherData.get("svg_overlays")
+        if not isinstance(raw_overlays, list) or not raw_overlays:
             self._win_method("_syncVectorOverlayActionState", self.sync_action_state)()
             return 0
+        overlays = list(raw_overlays)
 
         visible_flag = bool(visible)
         changed = 0
@@ -701,6 +742,7 @@ class VectorOverlayDockController(WindowControllerBase):
         visible: bool | None = None,
         z_order: int | None = None,
         refresh_dock: bool = True,
+        pivot: tuple[float, float] | None = None,
     ) -> bool:
         win = self._window
         overlay_index, current_record = win._overlay_record_model(overlay_id)
@@ -725,11 +767,15 @@ class VectorOverlayDockController(WindowControllerBase):
         if abs(target_transform.sx) < 1e-8 or abs(target_transform.sy) < 1e-8:
             raise ValueError("Overlay scale must be non-zero")
 
-        pivot = self._win_method("_overlay_bounds_center", self.overlay_bounds_center)(
-            overlay_id
+        resolved_pivot = (
+            pivot
+            if pivot is not None
+            else self._win_method("_overlay_bounds_center", self.overlay_bounds_center)(
+                overlay_id
+            )
         )
         affine_delta = overlay_delta_matrix(
-            current_transform, target_transform, pivot=pivot
+            current_transform, target_transform, pivot=resolved_pivot
         )
         has_geometry_delta = not (
             current_transform.tx == target_transform.tx
@@ -738,6 +784,18 @@ class VectorOverlayDockController(WindowControllerBase):
             and current_transform.sy == target_transform.sy
             and current_transform.rotation_deg == target_transform.rotation_deg
         )
+        canvas = getattr(win, "canvas", None)
+        if (
+            has_geometry_delta
+            and canvas is not None
+            and callable(getattr(canvas, "storeShapes", None))
+        ):
+            try:
+                canvas.storeShapes()
+            except Exception as exc:
+                logger.debug(
+                    "Failed storing undo snapshot before overlay transform: %s", exc
+                )
         for shape in win._iter_overlay_shapes(overlay_id):
             if has_geometry_delta:
                 apply_affine_to_shape_points(shape, affine_delta)
@@ -755,6 +813,10 @@ class VectorOverlayDockController(WindowControllerBase):
         current_record.transform = target_transform
         metadata = dict(current_record.metadata or {})
         metadata["transform"] = overlay_transform_to_dict(target_transform)
+        if has_geometry_delta and pivot is None:
+            metadata["manual_transform_applied"] = True
+        elif pivot == (0.0, 0.0):
+            metadata.pop("manual_transform_applied", None)
         current_record.metadata = metadata
         current_record.editable_shapes = [
             win._editable_shape_vector(shape)
@@ -797,12 +859,14 @@ class VectorOverlayDockController(WindowControllerBase):
         target = [dst for _src, dst, _key in pairs]
         matrix = solve_affine_from_landmarks(source, target)
 
-        for shape in win._iter_overlay_shapes(overlay_id):
-            apply_affine_to_shape_points(shape, matrix)
-            other = dict(getattr(shape, "other_data", {}) or {})
-            other["overlay_landmark_alignment_matrix"] = matrix.tolist()
-            other["overlay_landmark_pair_count"] = len(pairs)
-            shape.other_data = other
+        canvas = getattr(win, "canvas", None)
+        if canvas is not None and callable(getattr(canvas, "storeShapes", None)):
+            try:
+                canvas.storeShapes()
+            except Exception as exc:
+                logger.debug(
+                    "Failed storing undo snapshot before landmark alignment: %s", exc
+                )
 
         current_transform = current_record.transform
         reset_transform = OverlayTransform(
@@ -810,8 +874,18 @@ class VectorOverlayDockController(WindowControllerBase):
             visible=current_transform.visible,
             z_order=current_transform.z_order,
         )
+        reset_transform_dict = overlay_transform_to_dict(reset_transform)
+        for shape in win._iter_overlay_shapes(overlay_id):
+            apply_affine_to_shape_points(shape, matrix)
+            other = dict(getattr(shape, "other_data", {}) or {})
+            other["overlay_landmark_alignment_matrix"] = matrix.tolist()
+            other["overlay_landmark_pair_count"] = len(pairs)
+            other["overlay_document_transform"] = dict(reset_transform_dict)
+            shape.other_data = other
+
         metadata = dict(current_record.metadata or {})
-        metadata["transform"] = overlay_transform_to_dict(reset_transform)
+        metadata["transform"] = dict(reset_transform_dict)
+        metadata["manual_transform_applied"] = True
         metadata["landmark_alignment"] = {
             "affine_matrix": np.asarray(matrix, dtype=float).tolist(),
             "pair_count": len(pairs),
@@ -961,12 +1035,20 @@ class VectorOverlayDockController(WindowControllerBase):
 
         suffix = Path(target).suffix.lower()
         target_name = Path(target).name.lower()
-        if target_name.endswith(".labelme.json"):
-            exported = export_overlay_document_labelme(document, target)
-        elif suffix == ".json":
-            exported = export_overlay_document_json(document, target)
-        else:
-            exported = export_overlay_document_svg(document, target)
+        try:
+            if target_name.endswith(".labelme.json"):
+                exported = export_overlay_document_labelme(document, target)
+            elif suffix == ".json":
+                exported = export_overlay_document_json(document, target)
+            else:
+                exported = export_overlay_document_svg(document, target)
+        except (OSError, ValueError) as exc:
+            if hasattr(win, "errorMessage"):
+                win.errorMessage(
+                    self._tr("Export Vector Overlay"),
+                    self._tr("Failed to export vector overlay: %s") % str(exc),
+                )
+            return None
         win.lastOpenDir = str(exported.parent)
         self._post_status(
             self._tr("Exported corrected overlay to %s") % str(exported.name)

@@ -27,10 +27,20 @@ LARGE_IMAGE_DRAW_MODE_LABELS = {
 }
 
 
+_DRAW_MODE_LABELS_LOWER = {
+    k.lower(): v for k, v in LARGE_IMAGE_DRAW_MODE_LABELS.items()
+}
+
+
 def is_tile_native_create_mode(create_mode: str | None) -> bool:
     return str(create_mode or "").lower() in TILE_NATIVE_CREATE_MODES
 
 
 def large_image_draw_mode_label(create_mode: str | None) -> str:
     mode = str(create_mode or "")
-    return LARGE_IMAGE_DRAW_MODE_LABELS.get(mode, mode or "editing")
+    return (
+        LARGE_IMAGE_DRAW_MODE_LABELS.get(mode)
+        or _DRAW_MODE_LABELS_LOWER.get(mode.lower())
+        or mode
+        or "editing"
+    )

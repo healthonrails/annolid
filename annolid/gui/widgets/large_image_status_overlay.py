@@ -44,6 +44,7 @@ class LargeImageStatusOverlay(QtWidgets.QFrame):
             }
             """
         )
+        self._last_status_key: tuple[str, str, bool] | None = None
         self.hide()
 
     def set_status(
@@ -52,12 +53,20 @@ class LargeImageStatusOverlay(QtWidgets.QFrame):
         surface_text: str,
         details_text: str,
         visible: bool = True,
-    ) -> None:
-        self._surface_label.setText(str(surface_text or ""))
-        self._details_label.setText(str(details_text or ""))
-        self.setVisible(bool(visible and (surface_text or details_text)))
-        if self.isVisible():
+    ) -> bool:
+        surface = str(surface_text or "")
+        details = str(details_text or "")
+        show = bool(visible and (surface or details))
+        status_key = (surface, details, show)
+        if status_key == self._last_status_key:
+            return False
+        self._last_status_key = status_key
+        self._surface_label.setText(surface)
+        self._details_label.setText(details)
+        self.setVisible(show)
+        if show:
             self.adjustSize()
+        return True
 
     def current_text(self) -> str:
         return "\n".join(

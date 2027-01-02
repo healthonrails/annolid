@@ -1295,10 +1295,15 @@ def test_clear_current_large_image_cache_reloads_source(
     _ensure_qapp()
 
     source_path = tmp_path / "atlas.ome.tiff"
-    cached_path = tmp_path / "atlas_cached.pyramidal.tif"
+    cache_root = tmp_path / "cache_root"
+    cache_root.mkdir()
+    cached_path = cache_root / "atlas_cached.pyramidal.tif"
     data = np.arange(64 * 64, dtype=np.uint16).reshape(64, 64)
     tifffile.imwrite(source_path, data, ome=True)
     tifffile.imwrite(cached_path, data)
+    monkeypatch.setattr(
+        "annolid.io.large_image.cache.large_image_cache_root", lambda: cache_root
+    )
 
     original_open_large_image = window_base_module.open_large_image
     open_calls = []

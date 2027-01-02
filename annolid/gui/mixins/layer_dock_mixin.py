@@ -14,6 +14,7 @@ from annolid.gui.viewer_layers import (
     RasterLabelLayer,
     VectorOverlayLayer,
 )
+from annolid.utils.coerce import safe_float, safe_int
 
 logger = logging.getLogger(__name__)
 
@@ -274,6 +275,36 @@ class LayerDockMixin:
             else:
                 shape.visible = visible_flag
             changed = True
+        label_list = getattr(self, "labelList", None)
+        if label_list is not None:
+            target_ids = {id(shape) for shape in annotation_shapes}
+            target_state = QtCore.Qt.Checked if visible_flag else QtCore.Qt.Unchecked
+            with QtCore.QSignalBlocker(label_list):
+                if callable(getattr(label_list, "count", None)) and callable(
+                    getattr(label_list, "item", None)
+                ):
+                    items = [
+                        label_list.item(row) for row in range(int(label_list.count()))
+                    ]
+                else:
+                    items = list(label_list)
+                for item in items:
+                    if item is None:
+                        continue
+                    shape_fn = getattr(item, "shape", None)
+                    item_shape = shape_fn() if callable(shape_fn) else None
+                    if item_shape is not None and id(item_shape) in target_ids:
+                        item.setCheckState(target_state)
+        if not visible_flag:
+            hidden_ids = {id(shape) for shape in annotation_shapes}
+            selected_shapes = list(getattr(canvas, "selectedShapes", []) or [])
+            if any(id(shape) in hidden_ids for shape in selected_shapes):
+                remaining = [
+                    shape for shape in selected_shapes if id(shape) not in hidden_ids
+                ]
+                canvas.selectedShapes = remaining
+                for shape in annotation_shapes:
+                    shape.selected = False
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None:
             for shape in annotation_shapes:
@@ -541,21 +572,28 @@ class LayerDockMixin:
                 bool(
                     self.setRasterImageLayerPageIndex(
                         layer_id,
-                        int(payload.get("page_index", 0) or 0),
+                        int(safe_int(payload.get("page_index"), default=0) or 0),
                     )
                 )
                 or changed
             )
         if hasattr(self, "setRasterImageLayerTransform"):
+            tx = safe_float(payload.get("tx"), default=0.0)
+            ty = safe_float(payload.get("ty"), default=0.0)
+            sx = safe_float(payload.get("sx"), default=1.0)
+            sy = safe_float(payload.get("sy"), default=1.0)
+            rotation_deg = safe_float(payload.get("rotation_deg"), default=0.0)
             changed = (
                 bool(
                     self.setRasterImageLayerTransform(
                         layer_id,
-                        tx=float(payload.get("tx", 0.0) or 0.0),
-                        ty=float(payload.get("ty", 0.0) or 0.0),
-                        sx=float(payload.get("sx", 1.0) or 1.0),
-                        sy=float(payload.get("sy", 1.0) or 1.0),
-                        rotation_deg=float(payload.get("rotation_deg", 0.0) or 0.0),
+                        tx=0.0 if tx is None else float(tx),
+                        ty=0.0 if ty is None else float(ty),
+                        sx=1.0 if sx is None else float(sx),
+                        sy=1.0 if sy is None else float(sy),
+                        rotation_deg=(
+                            0.0 if rotation_deg is None else float(rotation_deg)
+                        ),
                     )
                 )
                 or changed
@@ -573,6 +611,15 @@ class LayerDockMixin:
         self, layer_id: str, settings: dict
     ) -> None:
         self._applyViewerLayerSettings(layer_id, settings)
+        save_fn = getattr(self, "saveFile", None)
+        has_target = bool(
+            getattr(self, "filename", None) or getattr(self, "imagePath", None)
+        )
+        if callable(save_fn) and has_target:
+            try:
+                save_fn()
+            except Exception as exc:
+                logger.debug("Failed saving viewer layer settings to file: %s", exc)
 
     def _onViewerLayerQuickTransformRequested(
         self, layer_id: str, payload: dict
@@ -584,10 +631,11 @@ class LayerDockMixin:
         action = str(data.get("action") or "").strip().lower()
         changed = False
         if action == "scale" and hasattr(self, "scaleRasterImageLayer"):
+            factor = safe_float(data.get("factor"), default=1.0)
             changed = bool(
                 self.scaleRasterImageLayer(
                     layer_id,
-                    factor=float(data.get("factor", 1.0) or 1.0),
+                    factor=1.0 if factor is None else float(factor),
                     keep_center=bool(data.get("keep_center", True)),
                 )
             )
@@ -600,10 +648,11 @@ class LayerDockMixin:
                 )
             )
         elif action == "rotate" and hasattr(self, "rotateRasterImageLayer"):
+            delta_deg = safe_float(data.get("delta_deg"), default=0.0)
             changed = bool(
                 self.rotateRasterImageLayer(
                     layer_id,
-                    delta_deg=float(data.get("delta_deg", 0.0) or 0.0),
+                    delta_deg=0.0 if delta_deg is None else float(delta_deg),
                 )
             )
         if changed:
@@ -617,5 +666,6 @@ class LayerDockMixin:
             return
         try:
             large_view.set_raster_overlay_arrow_mode(bool(enabled))
-        except Exception:
+        except Exception as exc:
+            logger.debug("Failed toggling interactive raster overlay resize: %s", exc)
             return

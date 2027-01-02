@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from annolid.gui.controllers._binding import resolve_window_controller
 from annolid.gui.controllers.raster_layer_controller import RasterLayerController
 from annolid.gui.status import post_window_status
 from annolid.gui.viewer_layers import AffineTransform, RasterImageLayer
+from annolid.utils.coerce import safe_float, safe_int
 from annolid.utils.logger import logger
 
 
@@ -23,13 +25,15 @@ def _raster_layer_controller_for(window: object) -> RasterLayerController:
 
 
 def _opt_float(mapping: dict | None, key: str, default: float) -> float:
-    raw = (mapping or {}).get(key)
-    return float(default) if raw is None else float(raw)
+    val = safe_float((mapping or {}).get(key), default=default)
+    if val is None or not math.isfinite(val):
+        return float(default)
+    return float(val)
 
 
 def _opt_int(mapping: dict | None, key: str, default: int) -> int:
-    raw = (mapping or {}).get(key)
-    return int(default) if raw is None else int(raw)
+    val = safe_int((mapping or {}).get(key), default=default)
+    return int(default) if val is None else int(val)
 
 
 def _find_raster_layer_record(records: list[dict], layer_id: str) -> dict | None:
@@ -128,6 +132,8 @@ class RasterLayerMixin:
                 )
 
     def setBaseRasterImageVisible(self, visible: bool) -> bool:
+        if str(getattr(self, "_active_image_view", "tiled") or "tiled") != "tiled":
+            return False
         large_view = getattr(self, "large_image_view", None)
         if large_view is None or not hasattr(large_view, "set_base_raster_visible"):
             return False
@@ -160,8 +166,11 @@ class RasterLayerMixin:
     def addRasterImageLayersFromPaths(self, paths: list[str]) -> int:
         normalized_paths = []
         for raw in list(paths or []):
-            path = Path(str(raw or "").strip()).expanduser()
-            if not path:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            path = Path(text).expanduser()
+            if not path.exists():
                 continue
             try:
                 resolved = str(path.resolve())
@@ -180,15 +189,16 @@ class RasterLayerMixin:
             max([9.0] + [_opt_float(record, "z_index", 9.0) for record in records])
             + 1.0
         )
-        added = 0
+        added_ids: list[str] = []
         for source_path in normalized_paths:
             if source_path in existing_sources:
                 continue
             existing_sources.add(source_path)
             layer_name = Path(source_path).name
+            new_id = f"raster_overlay_{uuid4().hex[:10]}"
             records.append(
                 {
-                    "id": f"raster_overlay_{uuid4().hex[:10]}",
+                    "id": new_id,
                     "name": layer_name,
                     "source_path": source_path,
                     "visible": True,
@@ -203,13 +213,27 @@ class RasterLayerMixin:
                 }
             )
             next_z += 1.0
-            added += 1
-        if added <= 0:
+            added_ids.append(new_id)
+        if not added_ids:
             return 0
         self._set_raster_layer_records(records)
         self._restoreRasterImageLayersFromState()
-        self._mark_raster_layers_dirty()
-        return int(added)
+        large_view = getattr(self, "large_image_view", None)
+        mounted_ids = (
+            {
+                str(item.get("id") or "")
+                for item in list(large_view.raster_overlay_layers_state() or [])
+                if isinstance(item, dict)
+            }
+            if large_view is not None
+            and hasattr(large_view, "raster_overlay_layers_state")
+            and str(getattr(self, "_active_image_view", "") or "") == "tiled"
+            else set(added_ids)
+        )
+        loaded_count = sum(1 for lid in added_ids if lid in mounted_ids)
+        if loaded_count > 0:
+            self._mark_raster_layers_dirty()
+        return int(loaded_count)
 
     def rasterOverlayLayers(self) -> list[RasterImageLayer]:
         large_view = getattr(self, "large_image_view", None)
@@ -414,7 +438,10 @@ class RasterLayerMixin:
         data = getattr(self, "otherData", None)
         if not isinstance(data, dict):
             return []
-        return list(data.get("raster_image_layers") or [])
+        raw = data.get("raster_image_layers")
+        if not isinstance(raw, list):
+            return []
+        return [dict(item) for item in raw if isinstance(item, dict)]
 
     def _set_raster_layer_records(self, records: list[dict]) -> None:
         if not isinstance(getattr(self, "otherData", None), dict):

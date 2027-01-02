@@ -11,6 +11,7 @@ from annolid.gui.shape import Shape
 from annolid.gui.tile_scheduler import TileRequestScheduler
 from annolid.gui.widgets.tiled_overlay_geometry import TileCache, TileKey
 from annolid.io.large_image import LargeImageBackend
+from annolid.utils.logger import logger
 
 
 @dataclass
@@ -23,6 +24,7 @@ class _RasterOverlayRuntime:
     opacity: float = 1.0
     z_index: float = 10.0
     page_index: int = 0
+    page_locked: bool = False
     tx: float = 0.0
     ty: float = 0.0
     sx: float = 1.0
@@ -105,9 +107,12 @@ class _ShapeGraphicsItem(QtWidgets.QGraphicsItem):
         normalized = max(0.01, float(current_scale))
         if abs(normalized - self.current_scale) < 1e-6:
             return
-        self.prepareGeometryChange()
-        self.current_scale = normalized
-        self.update()
+        if self.scene() is not None and self.isVisible():
+            self.prepareGeometryChange()
+            self.current_scale = normalized
+            self.update()
+        else:
+            self.current_scale = normalized
 
     def sync_shape_geometry(self) -> None:
         # Shape points are mutated externally while editing. Notify QGraphicsView
@@ -207,13 +212,13 @@ class _ShapeGraphicsItem(QtWidgets.QGraphicsItem):
                 return QtCore.QRectF()
             point = points[0]
             rect = QtCore.QRectF(float(point.x()), float(point.y()), 0.0, 0.0)
-        margin = max(8.0, self._visual_metrics() * 2.75)
+        inv_scale = 1.0 / max(float(self.current_scale or 1.0), 0.01)
+        margin = max(8.0, self._visual_metrics() * 3.0 * inv_scale)
         top_margin = margin
         right_margin = margin
         if getattr(self._ann_shape, "label", None) and bool(
             getattr(Shape, "show_label_names", True)
         ):
-            inv_scale = 1.0 / max(float(self.current_scale or 1.0), 0.01)
             top_margin = max(top_margin, 28.0 * inv_scale)
             right_margin = max(right_margin, 140.0 * inv_scale)
         return rect.adjusted(-margin, -top_margin, right_margin, margin)
@@ -229,6 +234,7 @@ class _ShapeGraphicsItem(QtWidgets.QGraphicsItem):
         try:
             return self.shape().contains(point)
         except Exception:
+            logger.debug("Failed evaluating _ShapeGraphicsItem.contains", exc_info=True)
             return False
 
     def paint(self, painter, option, widget=None) -> None:

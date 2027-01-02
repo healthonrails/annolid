@@ -457,7 +457,23 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
         source = str(self._copied_alignment.get("source_name") or "Unknown")
         self.alignment_copy_hint_label.setText(f"Copied from: {source}")
 
+    def _has_focused_settings_input(self) -> bool:
+        for widget in (
+            self.layer_name_edit,
+            self.page_spin,
+            self.tx_spin,
+            self.ty_spin,
+            self.sx_spin,
+            self.sy_spin,
+            self.rotation_spin,
+        ):
+            if widget.hasFocus():
+                return True
+        return False
+
     def _populate_settings_fields(self, layer: dict) -> None:
+        from annolid.utils.coerce import safe_float, safe_int
+
         self._settings_syncing = True
         try:
             self.source_path_edit.setText(str(layer.get("source_path") or ""))
@@ -470,12 +486,20 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
             else:
                 self.source_state_label.setText("")
             self.layer_name_edit.setText(str(layer.get("name") or ""))
-            self.page_spin.setValue(max(1, int(layer.get("page_index", 0) or 0) + 1))
-            self.tx_spin.setValue(float(layer.get("tx", 0.0) or 0.0))
-            self.ty_spin.setValue(float(layer.get("ty", 0.0) or 0.0))
-            self.sx_spin.setValue(max(0.000001, float(layer.get("sx", 1.0) or 1.0)))
-            self.sy_spin.setValue(max(0.000001, float(layer.get("sy", 1.0) or 1.0)))
-            self.rotation_spin.setValue(float(layer.get("rotation_deg", 0.0) or 0.0))
+            page_idx = safe_int(layer.get("page_index"), default=0)
+            self.page_spin.setValue(
+                max(1, int(0 if page_idx is None else page_idx) + 1)
+            )
+            tx = safe_float(layer.get("tx"), default=0.0)
+            ty = safe_float(layer.get("ty"), default=0.0)
+            sx = safe_float(layer.get("sx"), default=1.0)
+            sy = safe_float(layer.get("sy"), default=1.0)
+            rot = safe_float(layer.get("rotation_deg"), default=0.0)
+            self.tx_spin.setValue(0.0 if tx is None else float(tx))
+            self.ty_spin.setValue(0.0 if ty is None else float(ty))
+            self.sx_spin.setValue(max(0.000001, 1.0 if sx is None else float(sx)))
+            self.sy_spin.setValue(max(0.000001, 1.0 if sy is None else float(sy)))
+            self.rotation_spin.setValue(0.0 if rot is None else float(rot))
         finally:
             self._settings_syncing = False
 
@@ -584,15 +608,26 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
             return None
         return str(item.data(QtCore.Qt.UserRole) or "") or None
 
-    def _on_current_item_changed(self, current, _previous) -> None:
+    def _on_current_item_changed(
+        self,
+        current,
+        _previous,
+        *,
+        emit_selected: bool = True,
+        preserve_focused_settings: bool = False,
+    ) -> None:
+        from annolid.utils.coerce import safe_float
+
         layer_id = (
             str(current.data(QtCore.Qt.UserRole) or "") if current is not None else ""
         )
         layer = self._layer_map.get(layer_id, {})
         supports_opacity = bool(layer.get("supports_opacity", False))
         supports_translate = bool(layer.get("supports_translate", False))
-        raw_opacity = layer.get("opacity")
-        opacity_val = 1.0 if raw_opacity is None else float(raw_opacity)
+        raw_opacity = safe_float(layer.get("opacity"), default=1.0)
+        opacity_val = (
+            1.0 if raw_opacity is None else max(0.0, min(1.0, float(raw_opacity)))
+        )
         with QtCore.QSignalBlocker(self.opacity_slider):
             self.opacity_slider.setValue(int(round(opacity_val * 100.0)))
         self._set_opacity_enabled(supports_opacity)
@@ -600,10 +635,11 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
         self._set_translate_enabled(supports_translate)
         supports_settings = bool(layer.get("supports_settings", False))
         self._set_settings_enabled(supports_settings)
-        self._populate_settings_fields(layer if supports_settings else {})
+        if not (preserve_focused_settings and self._has_focused_settings_input()):
+            self._populate_settings_fields(layer if supports_settings else {})
         self._update_alignment_copy_hint()
         self.details_label.setText(str(layer.get("details", "") or ""))
-        if layer_id:
+        if emit_selected and layer_id:
             self.layerSelected.emit(layer_id)
 
     def _on_item_changed(self, item) -> None:
@@ -755,7 +791,10 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
         menu.addSeparator()
         move_top_action = menu.addAction("Move to Top")
         move_bottom_action = menu.addAction("Move to Bottom")
-        chosen = menu.exec(self.layer_list.mapToGlobal(pos))
+        exec_fn = getattr(menu, "exec_", None) or getattr(menu, "exec", None)
+        chosen = (
+            exec_fn(self.layer_list.mapToGlobal(pos)) if callable(exec_fn) else None
+        )
         if chosen is rename_action:
             current_name = str(layer.get("name") or layer_id)
             new_name, ok = QtWidgets.QInputDialog.getText(
@@ -781,14 +820,13 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
     def set_layers(
         self, layers: list[dict], *, selected_layer_id: str | None = None
     ) -> None:
+        previous_layer_id = self._current_layer_id()
         self._layer_map = {
             str(layer.get("id") or ""): dict(layer or {})
             for layer in list(layers or [])
             if str(layer.get("id") or "")
         }
-        preferred_layer_id = (
-            str(selected_layer_id or "").strip() or self._current_layer_id()
-        )
+        preferred_layer_id = str(selected_layer_id or "").strip() or previous_layer_id
         with QtCore.QSignalBlocker(self.layer_list):
             self.layer_list.clear()
             for layer in list(layers or []):
@@ -822,7 +860,8 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
             if self.layer_list.currentItem() is None and self.layer_list.count() > 0:
                 self.layer_list.setCurrentRow(0)
         self._update_layer_list_height()
-        if self.layer_list.currentItem() is None:
+        current_item = self.layer_list.currentItem()
+        if current_item is None:
             self.details_label.setText("")
             self._set_opacity_enabled(False)
             self._set_reorder_enabled(False)
@@ -831,4 +870,11 @@ class ViewerLayerDockWidget(QtWidgets.QDockWidget):
             self._populate_settings_fields({})
             self._update_alignment_copy_hint()
             return
-        self._on_current_item_changed(self.layer_list.currentItem(), None)
+        new_layer_id = str(current_item.data(QtCore.Qt.UserRole) or "") or None
+        same_layer = bool(new_layer_id and new_layer_id == previous_layer_id)
+        self._on_current_item_changed(
+            current_item,
+            None,
+            emit_selected=not same_layer,
+            preserve_focused_settings=same_layer,
+        )

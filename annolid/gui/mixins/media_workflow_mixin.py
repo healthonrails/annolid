@@ -1277,10 +1277,46 @@ class MediaWorkflowMixin:
             )
             return
 
+        previous_backend = getattr(self, "large_image_backend", None)
+        had_large_image = (
+            previous_backend is not None
+            or getattr(self, "_active_image_view", "canvas") != "canvas"
+        )
         if hasattr(self, "large_image_backend"):
             self.large_image_backend = None
         if hasattr(self, "_active_image_view"):
             self._active_image_view = "canvas"
+        if hasattr(self, "_large_image_surface_reason"):
+            self._large_image_surface_reason = ""
+        if hasattr(self, "_selected_viewer_layer_id"):
+            self._selected_viewer_layer_id = None
+        cancel_large_opt = getattr(self, "_cancelLargeImageOptimization", None)
+        if callable(cancel_large_opt):
+            try:
+                cancel_large_opt(wait_ms=100)
+            except Exception:
+                logger.debug(
+                    "Failed cancelling large-image optimization for generated image",
+                    exc_info=True,
+                )
+        clear_stack_nav = getattr(self, "_clear_large_image_stack_navigation", None)
+        if callable(clear_stack_nav):
+            try:
+                clear_stack_nav()
+            except Exception:
+                logger.debug(
+                    "Failed clearing large-image stack navigation for generated image",
+                    exc_info=True,
+                )
+        set_docks_active = getattr(self, "setLargeImageDocksActive", None)
+        if had_large_image and callable(set_docks_active):
+            try:
+                set_docks_active(False)
+            except Exception:
+                logger.debug(
+                    "Failed deactivating large-image docks for generated image",
+                    exc_info=True,
+                )
         if hasattr(self, "large_image_view") and hasattr(
             self.large_image_view, "clear"
         ):
@@ -1288,6 +1324,36 @@ class MediaWorkflowMixin:
                 self.large_image_view.clear()
             except (RuntimeError, AttributeError):
                 pass
+        if previous_backend is not None:
+            close_fn = getattr(previous_backend, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.debug(
+                        "Failed closing large-image backend for generated image",
+                        exc_info=True,
+                    )
+        if isinstance(getattr(self, "otherData", None), dict):
+            self.otherData = {}
+        refresh_vector_dock = getattr(self, "_refreshVectorOverlayDock", None)
+        if callable(refresh_vector_dock):
+            try:
+                refresh_vector_dock()
+            except Exception:
+                logger.debug(
+                    "Failed refreshing vector overlay dock for generated image",
+                    exc_info=True,
+                )
+        sync_large_doc = getattr(self, "_syncLargeImageDocument", None)
+        if had_large_image and callable(sync_large_doc):
+            try:
+                sync_large_doc()
+            except Exception:
+                logger.debug(
+                    "Failed syncing large-image document for generated image",
+                    exc_info=True,
+                )
         viewer_stack = getattr(self, "_viewer_stack", None)
         if viewer_stack is not None and hasattr(viewer_stack, "setCurrentWidget"):
             try:

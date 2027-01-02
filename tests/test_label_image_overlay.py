@@ -198,6 +198,10 @@ def test_label_overlay_host_autofits_small_label_image_to_large_view(
     tmp_path: Path,
 ) -> None:
     _ensure_qapp()
+    from annolid.gui.widgets.tiled_overlay_geometry import (
+        label_scene_to_level0,
+        overlay_level_affine_components,
+    )
 
     labels_path = tmp_path / "labels.tif"
     labels = np.zeros((320, 456), dtype=np.uint16)
@@ -207,10 +211,35 @@ def test_label_overlay_host_autofits_small_label_image_to_large_view(
 
     transform = host._default_label_overlay_transform(backend)
 
-    assert transform["sx"] > 1.0
-    assert transform["sy"] > 1.0
+    assert 0.0 < transform["sx"] <= 0.9 + 1e-6
+    assert 0.0 < transform["sy"] <= 0.9 + 1e-6
     assert transform["tx"] > 0.0
     assert transform["ty"] > 0.0
+    # Verify actual rendered scene extent fits centered at 90% with isotropic scale.
+    m11, _m12, _m21, m22, t_x, t_y = overlay_level_affine_components(
+        content_size=(24253, 16892),
+        level_size=(456, 320),
+        tx=transform["tx"],
+        ty=transform["ty"],
+        sx=transform["sx"],
+        sy=transform["sy"],
+        rotation_deg=0.0,
+    )
+    assert m11 == pytest.approx(m22, rel=1e-6)
+    assert t_x == pytest.approx(transform["tx"], abs=1e-3)
+    assert t_y == pytest.approx(transform["ty"], abs=1e-3)
+    assert t_x + m11 * 456.0 <= 24253.0
+    assert t_y + m22 * 320.0 <= 16892.0
+    # Center of base image maps back to center of label image (within 1px floor rounding).
+    center_px = label_scene_to_level0(
+        QtCore.QPointF(24253.0 / 2.0, 16892.0 / 2.0),
+        content_size=(24253, 16892),
+        level0_size=(456, 320),
+        transform=transform,
+    )
+    assert center_px is not None
+    assert abs(center_px[0] - 228) <= 1
+    assert abs(center_px[1] - 160) <= 1
 
 
 def test_label_overlay_visibility_toggle_updates_state(tmp_path: Path) -> None:

@@ -324,6 +324,10 @@ class TiledImageView(
                 logger.debug("Failed setting tiled viewport cursor: %s", exc)
 
     def restoreCursor(self) -> None:
+        if self.drawing():
+            self.overrideCursor(CURSOR_DRAW)
+            return
+        self._cursor = CURSOR_DEFAULT
         try:
             self.unsetCursor()
         except (AttributeError, RuntimeError) as exc:
@@ -336,7 +340,6 @@ class TiledImageView(
                     vp.unsetCursor()
             except (AttributeError, RuntimeError) as exc:
                 logger.debug("Failed unsetting tiled viewport cursor: %s", exc)
-        self._refresh_status_overlay()
 
     def enterEvent(self, event):
         self.overrideCursor(self._cursor)
@@ -359,19 +362,24 @@ class TiledImageView(
         convert_ms = 0.0
         shape_ms = 0.0
         tiles_ms = 0.0
+        self._tile_result_timer.stop()
+        self._visible_tiles_refresh_timer.stop()
         try:
             self._tile_scheduler.shutdown()
         except Exception as exc:
             logger.debug(
                 "Failed shutting down tile scheduler during set_backend: %s", exc
             )
+        prev_content_size = self._content_size
         self.clear_raster_overlay_layers(notify=False)
         self.backend = backend
         self.tile_cache = TileCache()
         self._tile_scheduler = TileRequestScheduler(
             cache_get=self.tile_cache.get,
             cache_put=self.tile_cache.put,
-            load_tile=self._load_raster_tile,
+            load_tile=lambda key, _backend=backend: self._load_raster_tile(
+                key, backend=_backend
+            ),
             async_load=True,
         )
         self._base_raster_visible = True
@@ -401,18 +409,28 @@ class TiledImageView(
             full_w, full_h = backend.get_level_shape(0)
         shape_ms = (perf_counter() - shape_started) * 1000.0
         self._content_size = (int(full_w), int(full_h))
+        if self._content_size != prev_content_size:
+            self._clear_label_tile_items()
         pixmap = QtGui.QPixmap.fromImage(image)
         self._pixmap_item.setPixmap(pixmap)
         self._pixmap_item.setOffset(0, 0)
+        self._pixmap_item.setScale(1.0)
         if pixmap.width() > 0 and pixmap.height() > 0:
-            self._pixmap_item.setScale(full_w / pixmap.width())
+            self._pixmap_item.setTransform(
+                QtGui.QTransform.fromScale(
+                    float(full_w) / float(pixmap.width()),
+                    float(full_h) / float(pixmap.height()),
+                )
+            )
+        else:
+            self._pixmap_item.setTransform(QtGui.QTransform())
         self._pixmap_item.setZValue(-100.0)
         self._scene.setSceneRect(0.0, 0.0, float(full_w), float(full_h))
         tiles_started = perf_counter()
         self.fit_to_window()
+        self._visible_tiles_refresh_timer.stop()
         self._refresh_visible_tiles_now()
         tiles_ms = (perf_counter() - tiles_started) * 1000.0
-        self._refresh_status_overlay()
         self._notify_host_large_image_document_changed()
         total_ms = (perf_counter() - started_at) * 1000.0
         logger.info(
@@ -444,6 +462,10 @@ class TiledImageView(
                 "Failed shutting down label tile scheduler during clear: %s", exc
             )
         self._tile_result_timer.stop()
+        self._visible_tiles_refresh_timer.stop()
+        self._raster_overlay_arrow_mode = False
+        self._end_raster_overlay_arrow_drag()
+        self._end_raster_overlay_drag()
         self.backend = None
         self._content_size = (0, 0)
         self.tile_cache = TileCache()
@@ -532,7 +554,7 @@ class TiledImageView(
     def scrollContentsBy(self, dx: int, dy: int) -> None:
         super().scrollContentsBy(dx, dy)
         self._queue_visible_tiles_refresh()
-        self._notify_host_large_image_document_changed()
+        self._defer_host_large_image_document_changed()
         if self.hasBehaviorOverlay():
             self._request_behavior_overlay_repaint()
 
@@ -540,7 +562,7 @@ class TiledImageView(
         super().wheelEvent(event)
         self._refresh_overlay_render_metrics()
         self._queue_visible_tiles_refresh()
-        self._notify_host_large_image_document_changed()
+        self._defer_host_large_image_document_changed()
 
     def mousePressEvent(self, event):
         pos = event.pos() if hasattr(event, "pos") else event.position().toPoint()
@@ -655,11 +677,6 @@ class TiledImageView(
         super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == QtCore.Qt.RightButton:
-            global_pos = event.globalPos() if hasattr(event, "globalPos") else None
-            if global_pos is not None and self._show_context_menu(global_pos):
-                event.accept()
-                return
         if event.button() == QtCore.Qt.LeftButton and self._dragging_raster_overlay:
             self._end_raster_overlay_drag()
             event.accept()
@@ -722,6 +739,7 @@ class TiledImageView(
         if self.drawing():
             if event.key() == QtCore.Qt.Key_Escape:
                 self.current = None
+                self._adjoining_default_point_pending = False
                 self._preview_item.setPath(QtGui.QPainterPath())
                 self._preview_vertices_item.setPath(QtGui.QPainterPath())
                 self._preview_close_item.setPath(QtGui.QPainterPath())
@@ -794,7 +812,8 @@ class TiledImageView(
         self.setToolTip(self.tr("Image"))
         super().leaveEvent(event)
 
-    def closeEvent(self, event):
+    def shutdown(self) -> None:
+        """Stop timers and shut down all async tile schedulers cleanly."""
         for timer in (
             getattr(self, "_tile_result_timer", None),
             getattr(self, "_visible_tiles_refresh_timer", None),
@@ -803,7 +822,9 @@ class TiledImageView(
                 try:
                     timer.stop()
                 except (AttributeError, RuntimeError) as exc:
-                    logger.debug("Failed stopping tiled view timer on close: %s", exc)
+                    logger.debug(
+                        "Failed stopping tiled view timer on shutdown: %s", exc
+                    )
         for scheduler in (
             getattr(self, "_tile_scheduler", None),
             getattr(self, "_label_tile_scheduler", None),
@@ -813,7 +834,7 @@ class TiledImageView(
                     scheduler.shutdown()
                 except Exception as exc:
                     logger.debug(
-                        "Failed shutting down tiled scheduler on close: %s", exc
+                        "Failed shutting down tiled scheduler on shutdown: %s", exc
                     )
         for runtime in list(self._raster_overlay_layers.values()):
             scheduler = runtime.tile_scheduler
@@ -822,7 +843,10 @@ class TiledImageView(
                     scheduler.shutdown()
                 except Exception as exc:
                     logger.debug(
-                        "Failed shutting down raster overlay scheduler on close: %s",
+                        "Failed shutting down raster overlay scheduler on shutdown: %s",
                         exc,
                     )
+
+    def closeEvent(self, event):
+        self.shutdown()
         super().closeEvent(event)

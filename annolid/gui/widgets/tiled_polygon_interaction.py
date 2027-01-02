@@ -49,16 +49,24 @@ class TiledPolygonInteractionMixin:
 
     def setEditing(self, value=True) -> None:
         self.mode = self.EDIT if value else self.CREATE
+        self._clearSharedBoundaryReshape()
+        self._dragging_shape = False
+        self._shape_moved_during_drag = False
+        self._active_shape = None
+        self._active_vertex_index = None
+        self._active_edge_index = None
+        self._last_scene_pos = None
         if self.mode == self.EDIT:
             self.current = None
             self._adjoining_default_point_pending = False
             self._clear_adjoining_source()
-            self._clearSharedBoundaryReshape()
             self._preview_item.setPath(QtGui.QPainterPath())
             self._preview_vertices_item.setPath(QtGui.QPainterPath())
             self._preview_close_item.setPath(QtGui.QPainterPath())
             self.drawingPolygon.emit(False)
             self.restoreCursor()
+        else:
+            self._set_selected_vertex(None, None)
         self._notify_host_large_image_document_changed()
 
     def _supports_create_mode(self, create_mode: str) -> bool:
@@ -102,6 +110,8 @@ class TiledPolygonInteractionMixin:
                     other.get("overlay_visible", True)
                 )
                 if visible and bool(getattr(shape, "points", []) or []):
+                    reused.content_size = self._content_size
+                    reused.setVisible(True)
                     reused.setOpacity(
                         max(0.0, min(1.0, float(other.get("overlay_opacity", 1.0))))
                     )
@@ -159,6 +169,7 @@ class TiledPolygonInteractionMixin:
     def _apply_selection(self, shapes, *, emit_signal: bool = False) -> None:
         selected = list(shapes or [])
         selected_ids = {id(shape) for shape in selected}
+        prev_selected_ids = {id(shape) for shape in (self.selectedShapes or [])}
         self.selectedShapes = [
             shape for shape in self._shapes if id(shape) in selected_ids
         ]
@@ -167,20 +178,39 @@ class TiledPolygonInteractionMixin:
             and id(self._selected_vertex_shape) not in selected_ids
         ):
             self._set_selected_vertex(None, None)
+        changed_ids = selected_ids ^ prev_selected_ids
         for shape in self._shapes:
+            is_sel = id(shape) in selected_ids
             try:
-                shape.selected = id(shape) in selected_ids
+                shape.selected = is_sel
             except (AttributeError, RuntimeError) as exc:
                 logger.debug("Failed setting shape.selected in tiled view: %s", exc)
             try:
-                if id(shape) not in selected_ids:
+                if not is_sel:
                     shape.highlightClear()
             except (AttributeError, RuntimeError) as exc:
                 logger.debug("Failed clearing shape highlight in tiled view: %s", exc)
-        self.set_shapes(self._shapes)
+        items_by_shape_id = {
+            id(item._ann_shape): item
+            for item in self._overlay_items
+            if isinstance(item, _ShapeGraphicsItem)
+        }
+        needs_rebuild = any(
+            id(s) not in items_by_shape_id
+            for s in self.selectedShapes
+            if getattr(s, "visible", True) and getattr(s, "points", None)
+        )
+        if needs_rebuild:
+            self.set_shapes(self._shapes)
+        else:
+            for shape_id in changed_ids | selected_ids:
+                item = items_by_shape_id.get(shape_id)
+                if item is not None and item.isVisible() and item.scene() is not None:
+                    item.update()
         if emit_signal:
             self.selectionChanged.emit(list(self.selectedShapes))
-        self._notify_host_large_image_document_changed()
+        if changed_ids or emit_signal:
+            self._defer_host_large_image_document_changed()
 
     def _set_selected_vertex(
         self, shape, index: int | None, *, apply_highlight: bool = True
@@ -270,7 +300,7 @@ class TiledPolygonInteractionMixin:
 
     def _selected_shared_boundary_candidate(self):
         shape = self._selected_polygon_source()
-        if shape is None:
+        if shape is None or (hasattr(shape, "is_locked") and shape.is_locked()):
             return None
         registry = getattr(self, "_shared_topology_registry", None)
         if not isinstance(registry, SharedTopologyRegistry):
@@ -304,6 +334,8 @@ class TiledPolygonInteractionMixin:
         shape = self._active_shape
         edge_index = self._active_edge_index
         if shape is None or edge_index is None:
+            return None, None
+        if hasattr(shape, "is_locked") and shape.is_locked():
             return None, None
         if str(getattr(shape, "shape_type", "") or "").lower() != "polygon":
             return None, None
@@ -359,7 +391,17 @@ class TiledPolygonInteractionMixin:
         edge_index = self._shared_boundary_edge_index
         if shape is None or edge_index is None:
             return False
-        if not self._shared_reshape_boundary(shape, int(edge_index), delta):
+        if hasattr(shape, "is_locked") and shape.is_locked():
+            return False
+        bounded = clamp_move_delta_to_scene(
+            [shape],
+            delta,
+            self.sceneRect(),
+            allow_outside=bool(self._allow_points_outside_image),
+        )
+        if bounded is None:
+            return False
+        if not self._shared_reshape_boundary(shape, int(edge_index), bounded):
             return False
         self._refresh_overlay_geometry()
         return True
@@ -370,6 +412,9 @@ class TiledPolygonInteractionMixin:
 
     def beginAdjoiningPolygonFromSeed(self, seed_shape) -> bool:
         if seed_shape is None:
+            return False
+        seed_points = getattr(seed_shape, "points", None) or []
+        if len(seed_points) < 2:
             return False
         seed = seed_shape
         self.current = seed
@@ -387,9 +432,10 @@ class TiledPolygonInteractionMixin:
         self.mode = self.CREATE
         self.createMode = "polygon"
         self.overrideCursor(CURSOR_DRAW)
-        last_point = QtCore.QPointF(seed.points[-1])
+        last_point = QtCore.QPointF(seed_points[-1])
+        before_len = len(self.current.points)
         self.current.addPoint(QtCore.QPointF(last_point))
-        self._adjoining_default_point_pending = True
+        self._adjoining_default_point_pending = len(self.current.points) > before_len
         self._update_drawing_preview(last_point)
         self.drawingPolygon.emit(True)
         self._notify_host_large_image_document_changed()
@@ -418,7 +464,17 @@ class TiledPolygonInteractionMixin:
         normalized = int(index)
         if normalized < 0 or normalized >= len(points):
             return False
-        if not self._shared_remove_vertex(shape, normalized):
+        removed = self._shared_remove_vertex(shape, normalized)
+        if (
+            not removed
+            and str(getattr(shape, "shape_type", "") or "").lower() != "polygon"
+        ):
+            before_count = len(points)
+            remove_fn = getattr(shape, "removePoint", None)
+            if callable(remove_fn):
+                remove_fn(normalized)
+                removed = len(getattr(shape, "points", []) or []) < before_count
+        if not removed:
             return False
         updated_points = list(getattr(shape, "points", []) or [])
         try:
@@ -426,7 +482,8 @@ class TiledPolygonInteractionMixin:
         except (AttributeError, RuntimeError) as exc:
             logger.debug("Failed clearing shape highlight after point removal: %s", exc)
         if not updated_points:
-            self._shapes = [item for item in self._shapes if item is not shape]
+            # Mutate in place to keep any shared list alias with canvas.shapes intact.
+            self._shapes[:] = [item for item in self._shapes if item is not shape]
             self._set_selected_vertex(None, None)
             selected = [item for item in self.selectedShapes if item is not shape]
             self._apply_selection(selected, emit_signal=True)
@@ -472,9 +529,24 @@ class TiledPolygonInteractionMixin:
                 matched_item = item
         if not visible_flag:
             try:
+                shape.selected = False
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug("Failed clearing hidden shape.selected: %s", exc)
+            try:
                 shape.highlightClear()
             except (AttributeError, RuntimeError) as exc:
                 logger.debug("Failed clearing hidden shape highlight: %s", exc)
+            if self._selected_vertex_shape is shape:
+                self._set_selected_vertex(None, None)
+            if self._active_shape is shape:
+                self._active_shape = None
+                self._active_vertex_index = None
+                self._active_edge_index = None
+                self._dragging_shape = False
+            if getattr(self, "_adjoining_source_shape", None) is shape:
+                self._clear_adjoining_source()
+            if getattr(self, "_shared_boundary_shape", None) is shape:
+                self._clearSharedBoundaryReshape()
             selected_changed = False
             next_selected = []
             for selected_shape in list(self.selectedShapes or []):
@@ -492,8 +564,6 @@ class TiledPolygonInteractionMixin:
                             "Failed emitting selectionChanged after hiding shape: %s",
                             exc,
                         )
-                if self._selected_vertex_shape is shape:
-                    self._set_selected_vertex(None, None)
         if visible_flag:
             self._refresh_overlay_geometry()
             self._notify_host_large_image_document_changed()
@@ -590,7 +660,12 @@ class TiledPolygonInteractionMixin:
             except Exception as exc:
                 logger.debug("Failed storing canvas shapes undo backup: %s", exc)
 
-    def _update_drawing_preview(self, scene_pos: QtCore.QPointF | None = None) -> None:
+    def _update_drawing_preview(
+        self,
+        scene_pos: QtCore.QPointF | None = None,
+        *,
+        pre_snapped: bool = False,
+    ) -> None:
         path = QtGui.QPainterPath()
         if self.current is None:
             self._preview_item.setPath(path)
@@ -612,26 +687,28 @@ class TiledPolygonInteractionMixin:
             if scene_pos is not None
             else QtCore.QPointF(points[-1])
         )
-        scene_target = self._drawing_snap_target(raw_target)
+        scene_target = (
+            raw_target if pre_snapped else self._drawing_snap_target(raw_target)
+        )
         close_target = self._polygon_close_target(scene_target)
         path.moveTo(points[0])
         if mode == "point":
             radius = 4.5
             path.addEllipse(points[0], radius, radius)
         elif mode in {"line", "rectangle", "circle"}:
-            if len(points) == 1:
-                path.lineTo(scene_target)
+            p2 = scene_target if len(points) == 1 else points[1]
+            if mode == "line":
+                path.lineTo(p2)
+            elif mode == "rectangle":
+                rect = QtCore.QRectF(points[0], p2).normalized()
+                path = QtGui.QPainterPath()
+                path.addRect(rect)
             else:
-                if mode == "line":
-                    path.lineTo(points[1])
-                elif mode == "rectangle":
-                    rect = QtCore.QRectF(points[0], points[1]).normalized()
-                    path.addRect(rect)
-                else:
-                    dx = float(points[1].x()) - float(points[0].x())
-                    dy = float(points[1].y()) - float(points[0].y())
-                    radius = max(0.0, (dx * dx + dy * dy) ** 0.5)
-                    path.addEllipse(points[0], radius, radius)
+                dx = float(p2.x()) - float(points[0].x())
+                dy = float(p2.y()) - float(points[0].y())
+                radius = max(0.0, math.hypot(dx, dy))
+                path = QtGui.QPainterPath()
+                path.addEllipse(points[0], radius, radius)
         elif mode == "oriented_rectangle":
             if len(points) == 1:
                 path.lineTo(scene_target)
@@ -806,8 +883,7 @@ class TiledPolygonInteractionMixin:
         self.newShape.emit()
 
     def setLastLabel(self, text, flags):
-        assert text
-        if not self._shapes:
+        if not text or not self._shapes:
             return []
         self._shapes[-1].label = text
         self._shapes[-1].flags = flags
@@ -826,6 +902,8 @@ class TiledPolygonInteractionMixin:
             self.drawingPolygon.emit(False)
             return
         if not self._shapes:
+            return
+        if hasattr(self._shapes[-1], "is_locked") and self._shapes[-1].is_locked():
             return
         self._shapes.pop()
         self.set_shapes(self._shapes)
@@ -865,7 +943,9 @@ class TiledPolygonInteractionMixin:
                     return False
                 if menu is None:
                     return False
-                menu.exec_(global_pos)
+                exec_fn = getattr(menu, "exec_", None) or getattr(menu, "exec", None)
+                if callable(exec_fn):
+                    exec_fn(global_pos)
                 return True
         seen = set()
         queue = [self, self.parentWidget(), self.parent(), self.window()]
@@ -886,13 +966,19 @@ class TiledPolygonInteractionMixin:
                     return False
                 if menu is None:
                     return False
-                menu.exec_(global_pos)
+                exec_fn = getattr(menu, "exec_", None) or getattr(menu, "exec", None)
+                if callable(exec_fn):
+                    exec_fn(global_pos)
                 return True
             queue.append(getattr(candidate, "parentWidget", lambda: None)())
             queue.append(getattr(candidate, "parent", lambda: None)())
         return False
 
     def set_selected_shapes(self, shapes) -> None:
+        incoming_ids = {id(shape) for shape in list(shapes or [])}
+        current_ids = {id(shape) for shape in (self.selectedShapes or [])}
+        if incoming_ids == current_ids:
+            return
         self._apply_selection(shapes, emit_signal=False)
 
     @staticmethod
@@ -946,15 +1032,16 @@ class TiledPolygonInteractionMixin:
                 continue
             line = item.line()
             length = line.length()
-            if length <= 0:
-                continue
-            dx = line.dx()
-            dy = line.dy()
-            t = (((query.x() - line.x1()) * dx) + ((query.y() - line.y1()) * dy)) / (
-                length * length
-            )
-            t = max(0.0, min(1.0, t))
-            closest = QtCore.QPointF(line.x1() + (dx * t), line.y1() + (dy * t))
+            if length <= 1e-9:
+                closest = line.p1()
+            else:
+                dx = line.dx()
+                dy = line.dy()
+                t = (
+                    ((query.x() - line.x1()) * dx) + ((query.y() - line.y1()) * dy)
+                ) / (length * length)
+                t = max(0.0, min(1.0, t))
+                closest = QtCore.QPointF(line.x1() + (dx * t), line.y1() + (dy * t))
             distance = QtCore.QLineF(query, closest).length()
             if distance > threshold:
                 continue
@@ -963,66 +1050,55 @@ class TiledPolygonInteractionMixin:
                 best_distance = distance
         return best_item
 
-    def _make_pair_overlay_items(self, shapes) -> list[QtWidgets.QGraphicsItem]:
-        overlay_points = {}
-        image_points = {}
-        pair_visible = {}
+    @staticmethod
+    def _collect_visible_landmark_pairs(
+        shapes,
+    ) -> list[tuple[str, QtCore.QPointF, QtCore.QPointF]]:
+        overlay_points: dict[str, QtCore.QPointF] = {}
+        image_points: dict[str, QtCore.QPointF] = {}
+        pair_visible: dict[str, bool] = {}
         for shape in list(shapes or []):
             if str(getattr(shape, "shape_type", "") or "").lower() != "point":
                 continue
             points = getattr(shape, "points", None) or []
             if not points:
                 continue
-            other = dict(getattr(shape, "other_data", {}) or {})
+            other = getattr(shape, "other_data", None)
+            if not isinstance(other, dict):
+                continue
             pair_id = str(other.get("overlay_landmark_pair_id") or "")
             if not pair_id:
                 continue
-            point = points[0]
-            coords = (float(point.x()), float(point.y()))
+            shape_vis = bool(getattr(shape, "visible", True)) and bool(
+                other.get("overlay_visible", True)
+            )
+            pt = QtCore.QPointF(float(points[0].x()), float(points[0].y()))
             if "overlay_id" in other:
-                overlay_points[pair_id] = coords
-                pair_visible[pair_id] = bool(
+                overlay_points[pair_id] = pt
+                pair_visible[pair_id] = shape_vis and bool(
                     other.get("overlay_landmarks_visible", True)
                 )
-            else:
-                image_points[pair_id] = coords
-        items = []
+            elif shape_vis:
+                image_points[pair_id] = pt
+        pairs: list[tuple[str, QtCore.QPointF, QtCore.QPointF]] = []
         for pair_id, src in overlay_points.items():
             dst = image_points.get(pair_id)
             if dst is None or not bool(pair_visible.get(pair_id, True)):
                 continue
-            line_item = _LandmarkPairItem(pair_id, src[0], src[1], dst[0], dst[1])
+            pairs.append((pair_id, src, dst))
+        return pairs
+
+    def _make_pair_overlay_items(self, shapes) -> list[QtWidgets.QGraphicsItem]:
+        items = []
+        for pair_id, src, dst in self._collect_visible_landmark_pairs(shapes):
+            line_item = _LandmarkPairItem(pair_id, src.x(), src.y(), dst.x(), dst.y())
             line_item.set_selected(pair_id == self._selected_overlay_landmark_pair_id)
             items.append(line_item)
         return items
 
     def _make_pair_endpoint_items(self, shapes) -> list[QtWidgets.QGraphicsItem]:
-        overlay_points = {}
-        image_points = {}
-        pair_visible = {}
-        for shape in list(shapes or []):
-            if str(getattr(shape, "shape_type", "") or "").lower() != "point":
-                continue
-            points = getattr(shape, "points", None) or []
-            if not points:
-                continue
-            other = dict(getattr(shape, "other_data", {}) or {})
-            pair_id = str(other.get("overlay_landmark_pair_id") or "")
-            if not pair_id:
-                continue
-            point = QtCore.QPointF(float(points[0].x()), float(points[0].y()))
-            if "overlay_id" in other:
-                overlay_points[pair_id] = point
-                pair_visible[pair_id] = bool(
-                    other.get("overlay_landmarks_visible", True)
-                )
-            else:
-                image_points[pair_id] = point
         items = []
-        for pair_id, src in overlay_points.items():
-            dst = image_points.get(pair_id)
-            if dst is None or not bool(pair_visible.get(pair_id, True)):
-                continue
+        for pair_id, src, dst in self._collect_visible_landmark_pairs(shapes):
             for point in (src, dst):
                 endpoint_item = _LandmarkPairEndpointItem(pair_id, point)
                 endpoint_item.set_selected(
@@ -1177,10 +1253,12 @@ class TiledPolygonInteractionMixin:
                     snapped_scene_pos,
                 )
                 if corners is not None:
-                    self.current.points = [
-                        self._clamp_scene_point(QtCore.QPointF(cx, cy))
-                        for cx, cy in corners
-                    ]
+                    qcorners = [QtCore.QPointF(cx, cy) for cx, cy in corners]
+                    scene_rect = self.sceneRect()
+                    if not self._allow_points_outside_image and not scene_rect.isNull():
+                        if not all(scene_rect.contains(pt) for pt in qcorners):
+                            return
+                    self.current.points = qcorners
                     self.current.point_labels = [1] * len(self.current.points)
                     self.finalise()
         elif mode == "circle_3p":
@@ -1211,25 +1289,26 @@ class TiledPolygonInteractionMixin:
     def _handle_editing_left_press(self, event, scene_pos: QtCore.QPointF) -> bool:
         shape, vertex_index, hit_kind = self._shape_hit_test(scene_pos)
         if shape is not None:
-            if self._shared_boundary_reshape_mode:
-                shared_shape, shared_edge_index = self._shared_boundary_source()
-                if shared_shape is not None and shared_edge_index is not None:
-                    self._shared_boundary_shape = shared_shape
-                    self._shared_boundary_edge_index = shared_edge_index
-                    self._dragging_shared_boundary = True
-                    self._shared_boundary_last_pos = QtCore.QPointF(scene_pos)
-                    self.overrideCursor(CURSOR_MOVE)
-                    return True
             if hit_kind == "edge" and bool(
                 getattr(shape, "canAddPoint", lambda: False)()
             ):
                 insert_index = int(vertex_index)
                 target_point = self._clamp_scene_point(scene_pos)
-                self._shared_insert_vertex_on_edge(
+                inserted = self._shared_insert_vertex_on_edge(
                     shape,
                     insert_index,
                     QtCore.QPointF(target_point),
                 )
+                if not inserted and (
+                    str(getattr(shape, "shape_type", "") or "").lower() != "polygon"
+                ):
+                    insert_fn = getattr(shape, "insertPoint", None)
+                    before_len = len(getattr(shape, "points", []) or [])
+                    if callable(insert_fn):
+                        insert_fn(insert_index, QtCore.QPointF(target_point))
+                        inserted = len(getattr(shape, "points", []) or []) > before_len
+                if not inserted:
+                    return True
                 try:
                     shape.highlightVertex(insert_index, shape.MOVE_VERTEX)
                 except (
@@ -1253,20 +1332,41 @@ class TiledPolygonInteractionMixin:
                 self._apply_selection([shape], emit_signal=True)
                 self._refresh_overlay_geometry()
                 return True
-            multi = bool(event.modifiers() & QtCore.Qt.ControlModifier)
+            multi = bool(
+                event.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.MetaModifier)
+            )
             current = list(self.selectedShapes or [])
+            current_ids = {id(item) for item in current}
+            deselected = False
             if multi:
-                current_ids = {id(item) for item in current}
                 if id(shape) in current_ids:
                     selected = [item for item in current if id(item) != id(shape)]
+                    deselected = True
                 else:
                     selected = current + [shape]
+            elif hit_kind == "shape" and len(current) > 1 and id(shape) in current_ids:
+                # Keep multi-selection intact when clicking inside one of the selected shapes to drag.
+                selected = current
             else:
                 selected = [shape]
-            self._active_shape = shape
             is_locked_hit = hit_kind == "locked_shape" or (
                 hasattr(shape, "is_locked") and shape.is_locked()
             )
+            if deselected:
+                self._active_shape = None
+                self._active_vertex_index = None
+                self._active_edge_index = None
+                self._dragging_shape = False
+                self._shape_moved_during_drag = False
+                self._last_scene_pos = None
+                self._set_selected_vertex(None, None)
+                try:
+                    shape.highlightClear()
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed clearing highlight on deselect: %s", exc)
+                self._apply_selection(selected, emit_signal=True)
+                return True
+            self._active_shape = shape
             self._active_vertex_index = (
                 vertex_index if (hit_kind == "vertex" and not is_locked_hit) else None
             )
@@ -1359,7 +1459,7 @@ class TiledPolygonInteractionMixin:
             self.overrideCursor(CURSOR_DRAW)
             self._set_hover_feedback(self.tr("Click to create point"))
         if self.current is not None:
-            self._update_drawing_preview(snapped_scene_pos)
+            self._update_drawing_preview(snapped_scene_pos, pre_snapped=True)
 
     def _handle_dragging_shape_mouse_move(
         self, event, scene_pos: QtCore.QPointF
@@ -1399,16 +1499,19 @@ class TiledPolygonInteractionMixin:
                         target,
                     )
                 )
-                clamped_pts = [
-                    self._clamp_scene_point(QtCore.QPointF(px, py))
-                    for px, py in updated_pts
-                ]
-                if any(
+                updated_qpts = [QtCore.QPointF(px, py) for px, py in updated_pts]
+                scene_rect = self.sceneRect()
+                in_bounds = (
+                    self._allow_points_outside_image
+                    or scene_rect.isNull()
+                    or all(scene_rect.contains(pt) for pt in updated_qpts)
+                )
+                if in_bounds and any(
                     abs(float(a.x()) - float(b.x())) > 1e-8
                     or abs(float(a.y()) - float(b.y())) > 1e-8
-                    for a, b in zip(self._active_shape.points, clamped_pts)
+                    for a, b in zip(self._active_shape.points, updated_qpts)
                 ):
-                    self._active_shape.points = clamped_pts
+                    self._active_shape.points = updated_qpts
                     moved = True
             else:
                 bounded = target - old_point
