@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import importlib.util
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import zipfile
@@ -50,6 +51,7 @@ from annolid.services.frame_selection_scoring import (
     _run_diversity_algorithm,
 )
 from annolid.utils.atomic_io import atomic_write_json
+from annolid.utils.video_probe import open_video_capture, probe_capture_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -506,10 +508,17 @@ def find_cached_video_embedding_indices(
                     continue
                 meta_video = str(meta.get("video_path") or "")
                 same_path = bool(meta_video and Path(meta_video) == resolved)
+                meta_size = int(meta.get("video_size") or 0)
+                meta_mtime_ns = int(meta.get("video_mtime_ns") or 0)
+                if file_size > 0 and (
+                    (meta_size > 0 and meta_size != file_size)
+                    or (meta_mtime_ns > 0 and meta_mtime_ns != mtime_ns)
+                ):
+                    continue
                 same_stat = (
                     file_size > 0
-                    and int(meta.get("video_size") or 0) == file_size
-                    and int(meta.get("video_mtime_ns") or 0) == mtime_ns
+                    and meta_size == file_size
+                    and meta_mtime_ns == mtime_ns
                 )
                 if not (same_path or same_stat):
                     continue
@@ -699,23 +708,29 @@ def _resolve_video_bounds(
     start_frame: Optional[int],
     end_frame: Optional[int],
 ) -> Tuple[int, float, int, int]:
-    cap = cv2.VideoCapture(str(vpath))
-    if not cap.isOpened():
-        raise RuntimeError(f"Unable to open video: {vpath}")
-    try:
+    with open_video_capture(vpath, cv2_module=cv2) as cap:
+        assert cap is not None
+        meta = probe_capture_metadata(cap, vpath, cv2_module=cv2)
         total_frames, lo, hi = _resolve_frame_bounds(
             cap, start_seconds=start_seconds, end_seconds=end_seconds
         )
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    finally:
-        cap.release()
+        fps = (
+            float(meta.fps)
+            if math.isfinite(float(meta.fps)) and float(meta.fps) > 0.0
+            else 0.0
+        )
 
     if total_frames <= 0:
         return 0, fps, 0, 0
     if start_frame is not None:
         lo = max(0, min(int(start_frame), total_frames - 1))
     if end_frame is not None:
-        hi = max(lo, min(int(end_frame), total_frames - 1))
+        end_idx = int(end_frame)
+        if end_idx < 0:
+            hi = total_frames - 1
+        else:
+            hi = min(end_idx, total_frames - 1)
+    hi = max(lo, hi)
     return total_frames, fps, lo, hi
 
 
@@ -798,8 +813,11 @@ def _params_from_cached_backend_key(
             params["model_id"] = str(backend_key[1])
         if len(backend_key) >= 3 and backend_key[2]:
             params["quantization"] = str(backend_key[2])
-        if len(backend_key) >= 4 and str(backend_key[3]).isdigit():
-            params["matryoshka_dim"] = int(backend_key[3])
+        if len(backend_key) >= 4:
+            if str(backend_key[3]).isdigit():
+                params["matryoshka_dim"] = int(backend_key[3])
+            else:
+                params.pop("matryoshka_dim", None)
         if len(backend_key) >= 5 and str(backend_key[4]).isdigit():
             params["image_max_soft_tokens"] = int(backend_key[4])
         if len(backend_key) >= 6 and str(backend_key[5]).isdigit():
@@ -809,8 +827,11 @@ def _params_from_cached_backend_key(
             params["model_name"] = str(backend_key[1])
         if len(backend_key) >= 3 and str(backend_key[2]).isdigit():
             params["short_side"] = int(backend_key[2])
-        if len(backend_key) >= 5 and str(backend_key[4]).isdigit():
-            params["matryoshka_dim"] = int(backend_key[4])
+        if len(backend_key) >= 5:
+            if str(backend_key[4]).isdigit():
+                params["matryoshka_dim"] = int(backend_key[4])
+            else:
+                params.pop("matryoshka_dim", None)
     return params
 
 
@@ -882,6 +903,8 @@ def _compute_embedding_features_for_video(
     # 1. Explicit precomputed index object or .npz path.
     if isinstance(precomputed_index, VideoFrameEmbeddingIndex):
         active_index = precomputed_index
+        if embedding_index_path:
+            cache_path_used = str(Path(embedding_index_path).expanduser().resolve())
         cache_hit = True
         bkey = tuple(str(x) for x in (active_index.metadata.get("backend_key") or ()))
         if bkey:
@@ -1087,13 +1110,20 @@ def _compute_embedding_features_for_video(
             active_index.frame_indices <= int(hi)
         )
         frame_indices = [int(v) for v in active_index.frame_indices[mask].tolist()]
-        embeddings = active_index.embeddings[mask].astype(np.float32, copy=False)
+        embeddings = _normalize_feature_matrix(
+            active_index.embeddings[mask].astype(np.float32, copy=False)
+        )
 
         relevance_scores: Optional[np.ndarray] = None
         if clean_query is not None and len(frame_indices) > 0:
             if active_backend is not None and active_backend.supports_text:
-                qvec = active_backend.embed_text(clean_query).astype(
-                    np.float32, copy=False
+                qvec = np.nan_to_num(
+                    active_backend.embed_text(clean_query).astype(
+                        np.float32, copy=False
+                    ),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
                 )
                 emb_dim = int(embeddings.shape[1]) if embeddings.ndim == 2 else 0
                 # Support Matryoshka truncation if text encoder returned full 768d
@@ -1101,7 +1131,7 @@ def _compute_embedding_features_for_video(
                 if emb_dim > 0 and qvec.shape[0] > emb_dim:
                     qvec = qvec[:emb_dim]
                 qnorm = float(np.linalg.norm(qvec))
-                if qnorm > 1e-8:
+                if qnorm > 1e-8 and math.isfinite(qnorm):
                     qvec = (qvec / qnorm).astype(np.float32, copy=False)
                 if qvec.shape[0] == emb_dim:
                     relevance_scores = (embeddings @ qvec).astype(
@@ -1116,7 +1146,7 @@ def _compute_embedding_features_for_video(
 
         return (
             frame_indices,
-            _normalize_feature_matrix(embeddings),
+            embeddings,
             relevance_scores,
             cache_path_used,
             cache_hit,
@@ -1199,6 +1229,7 @@ def _select_structural_frames(
     resolved_backend_name = "none"
     motion_by_frame: Dict[int, float] = {}
     role_tag = algo_norm
+    eff_excluded_labeled = len(labeled_in_range) if cfg.exclude_labeled else 0
     if algo_norm == "uniform":
         if progress_callback is not None:
             progress_callback(20.0, f"Selecting {k_target} uniformly spaced frames…")
@@ -1209,6 +1240,7 @@ def _select_structural_frames(
         ]
         if not pool:
             pool = list(range(lo, hi + 1))
+            eff_excluded_labeled = 0
         pos = select_uniform_frame_indices(len(pool), k_target)
         chosen_indices = [pool[p] for p in pos]
     elif algo_norm == "random":
@@ -1221,6 +1253,7 @@ def _select_structural_frames(
         ]
         if not pool:
             pool = list(range(lo, hi + 1))
+            eff_excluded_labeled = 0
         rng = np.random.default_rng(int(cfg.seed))
         if k_target >= len(pool):
             chosen_indices = list(pool)
@@ -1230,6 +1263,9 @@ def _select_structural_frames(
             )
     elif algo_norm == "flow":
         role_tag = "motion_peak"
+        excluded_for_flow = (
+            labeled_in_range if (cfg.exclude_labeled and labeled_in_range) else None
+        )
         chosen_indices, motion_by_frame = select_flow_frame_indices(
             vpath,
             k_target,
@@ -1237,25 +1273,36 @@ def _select_structural_frames(
             end_frame=hi,
             max_candidates=max(int(cfg.max_candidates), k_target * 4),
             min_frame_gap=eff_min_gap,
+            exclude_frames=excluded_for_flow,
             progress_callback=progress_callback,
             is_stopped=is_stopped,
         )
-        if cfg.exclude_labeled and labeled_in_range:
-            chosen_indices = [
-                idx for idx in chosen_indices if idx not in labeled_in_range
-            ]
+        if (
+            excluded_for_flow
+            and chosen_indices
+            and any(idx in excluded_for_flow for idx in chosen_indices)
+        ):
+            eff_excluded_labeled = 0
     else:  # keyframes
         role_tag = "keyframe"
         if progress_callback is not None:
             progress_callback(25.0, "Reading video keyframe timestamps…")
-        max_kf = None if int(cfg.num_frames) == -1 else k_target
-        chosen_indices = select_keyframe_indices(
-            vpath, start_frame=lo, end_frame=hi, max_frames=max_kf
+        all_keyframes = select_keyframe_indices(
+            vpath, start_frame=lo, end_frame=hi, max_frames=None
         )
         if cfg.exclude_labeled and labeled_in_range:
-            chosen_indices = [
-                idx for idx in chosen_indices if idx not in labeled_in_range
-            ]
+            unlabeled_kf = [idx for idx in all_keyframes if idx not in labeled_in_range]
+            if unlabeled_kf:
+                eff_excluded_labeled = len(all_keyframes) - len(unlabeled_kf)
+                chosen_indices = unlabeled_kf
+            else:
+                eff_excluded_labeled = 0
+                chosen_indices = all_keyframes
+        else:
+            chosen_indices = all_keyframes
+        if int(cfg.num_frames) != -1 and len(chosen_indices) > k_target:
+            sub_pos = select_uniform_frame_indices(len(chosen_indices), k_target)
+            chosen_indices = [chosen_indices[p] for p in sub_pos]
 
     if is_stopped is not None and is_stopped():
         return _empty_frame_selection_result(
@@ -1270,7 +1317,7 @@ def _select_structural_frames(
             lo=lo,
             hi=hi,
             candidate_count=span,
-            excluded_labeled_count=len(labeled_in_range) if cfg.exclude_labeled else 0,
+            excluded_labeled_count=eff_excluded_labeled,
             cancelled=True,
         )
 
@@ -1308,7 +1355,7 @@ def _select_structural_frames(
         lo=lo,
         hi=hi,
         candidate_count=span,
-        excluded_labeled_count=len(labeled_in_range) if cfg.exclude_labeled else 0,
+        excluded_labeled_count=eff_excluded_labeled,
         filtered_blur_count=0,
         selected_items=items_list,
         embedding_cache_path=None,
@@ -1329,15 +1376,16 @@ def _resolve_effective_feature_backend(
     k_target: int,
     lo: int,
     hi: int,
-) -> tuple[str, Optional[str]]:
+) -> tuple[str, Optional[str], Optional[Any]]:
     requested_backend = str(cfg.feature_backend or "auto").strip().lower()
     auto_cached_path: Optional[str] = None
+    auto_loaded_index: Optional[Any] = None
     if backend is not None:
-        return "embedding_instance", None
+        return "embedding_instance", None, None
     if precomputed_index is not None or cfg.embedding_index_path:
-        return "cached_index", None
+        return "cached_index", None, None
     if requested_backend != "auto":
-        return requested_backend, None
+        return requested_backend, None, None
 
     cached_list = (
         find_cached_video_embedding_indices(vpath, cache_dir=cache_dir)
@@ -1362,6 +1410,7 @@ def _resolve_effective_feature_backend(
                 if in_rng >= min_needed:
                     effective_backend_mode = "cached_index"
                     auto_cached_path = cand_cache.path
+                    auto_loaded_index = loaded_check
                     break
             except Exception:
                 logger.debug(
@@ -1370,7 +1419,7 @@ def _resolve_effective_feature_backend(
                     exc_info=True,
                 )
                 continue
-    return effective_backend_mode, auto_cached_path
+    return effective_backend_mode, auto_cached_path, auto_loaded_index
 
 
 def _extract_candidate_features_for_selection(
@@ -1631,11 +1680,10 @@ def select_frames_for_labeling(
             hi=hi,
         )
 
-    # Fast-path when requesting all frames (`num_frames == -1`) without blur/text filtering.
+    # Fast-path when requesting all frames (`num_frames == -1`) without text filtering.
     if (
         int(cfg.num_frames) == -1
         and algo_norm not in {"keyframes"}
-        and not cfg.filter_blur
         and not (cfg.query_text and str(cfg.query_text).strip())
     ):
         chosen_all = [
@@ -1696,16 +1744,18 @@ def select_frames_for_labeling(
             is_stopped=is_stopped,
         )
 
-    effective_backend_mode, auto_cached_path = _resolve_effective_feature_backend(
-        vpath=vpath,
-        cfg=cfg,
-        backend=backend,
-        precomputed_index=precomputed_index,
-        cache_dir=cache_dir,
-        span=span,
-        k_target=k_target,
-        lo=lo,
-        hi=hi,
+    effective_backend_mode, auto_cached_path, auto_loaded_index = (
+        _resolve_effective_feature_backend(
+            vpath=vpath,
+            cfg=cfg,
+            backend=backend,
+            precomputed_index=precomputed_index,
+            cache_dir=cache_dir,
+            span=span,
+            k_target=k_target,
+            lo=lo,
+            hi=hi,
+        )
     )
     extracted = _extract_candidate_features_for_selection(
         vpath=vpath,
@@ -1713,7 +1763,9 @@ def select_frames_for_labeling(
         profile=profile,
         effective_backend_mode=effective_backend_mode,
         backend=backend,
-        precomputed_index=precomputed_index,
+        precomputed_index=(
+            precomputed_index if precomputed_index is not None else auto_loaded_index
+        ),
         auto_cached_path=auto_cached_path,
         cache_dir=cache_dir,
         total_frames=total_frames,
@@ -1879,6 +1931,7 @@ def _finalize_selection_result(
             image_format=cfg.image_format,
             progress_callback=progress_callback,
             progress_start=84.0,
+            is_stopped=is_stopped,
         )
         saved_by_idx = {
             int(idx): str(path) for idx, path in zip(saved_idx, saved_files)
@@ -1916,6 +1969,10 @@ def _finalize_selection_result(
             queue_file = default_queue_manifest_path(vpath, ann_dir)
         manifest_path = str(queue_file)
 
+    cancelled = bool(is_stopped is not None and is_stopped())
+    if cancelled:
+        manifest_path = None
+
     result = FrameSelectionResult(
         video_path=str(vpath),
         task=profile.key,
@@ -1936,10 +1993,10 @@ def _finalize_selection_result(
         embedding_cache_path=embedding_cache_path,
         embedding_cache_hit=bool(embedding_cache_hit),
         query_text=str(cfg.query_text).strip() if cfg.query_text else None,
-        cancelled=bool(is_stopped is not None and is_stopped()),
+        cancelled=cancelled,
     )
 
-    if manifest_path is not None:
+    if manifest_path is not None and not cancelled:
         try:
             Path(manifest_path).parent.mkdir(parents=True, exist_ok=True)
             atomic_write_json(Path(manifest_path), result.to_dict(), indent=2)
@@ -1972,6 +2029,7 @@ def materialize_selected_frames(
     annotation_dir: Optional[Union[str, Path]] = None,
     base_result: Optional[FrameSelectionResult] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    is_stopped: Optional[Callable[[], bool]] = None,
 ) -> FrameSelectionResult:
     """Write an existing virtual selection queue to disk as images + manifest."""
     vpath = Path(video_path).expanduser().resolve()
@@ -1988,21 +2046,22 @@ def materialize_selected_frames(
         end_frame=None,
     )
 
-    items: List[SelectedFrameItem] = []
+    dedup_items: Dict[int, SelectedFrameItem] = {}
     for entry in items_or_indices:
         if isinstance(entry, SelectedFrameItem):
-            items.append(entry)
+            idx = int(entry.frame_index)
+            if idx >= 0 and idx not in dedup_items:
+                dedup_items[idx] = entry
         else:
             idx = int(entry)
-            items.append(
-                SelectedFrameItem(
+            if idx >= 0 and idx not in dedup_items:
+                dedup_items[idx] = SelectedFrameItem(
                     frame_index=idx,
                     timestamp_sec=(float(idx) / fps) if fps > 0.0 else None,
                     selection_role="queued",
                     reason="Exported from label queue",
                 )
-            )
-    items.sort(key=lambda item: item.frame_index)
+    items: List[SelectedFrameItem] = [dedup_items[k] for k in sorted(dedup_items)]
 
     indices = [item.frame_index for item in items]
     saved_idx, saved_files = _write_selected_frames(
@@ -2012,11 +2071,15 @@ def materialize_selected_frames(
         image_format=image_format,
         progress_callback=progress_callback,
         progress_start=5.0,
+        is_stopped=is_stopped,
     )
     saved_by_idx = {int(i): str(p) for i, p in zip(saved_idx, saved_files)}
 
     if copy_existing_labels:
+        from annolid.annotation.negative_frames import is_labeled_frame_payload
         from annolid.infrastructure import AnnotationStore, load_labelme_json
+        from annolid.utils.annotation_store import iter_annotation_stores_in_dir
+        from annolid.utils.annotation_store_codec import _record_to_labelme_payload
 
         src_ann_dir = (
             Path(annotation_dir).expanduser().resolve()
@@ -2024,16 +2087,16 @@ def materialize_selected_frames(
             else vpath.with_suffix("")
         )
         if src_ann_dir.is_dir():
-            store: Optional[Any] = None
-            try:
-                stub = src_ann_dir / f"{src_ann_dir.name}_000000000.json"
-                cand_store = AnnotationStore.for_frame_path(stub)
-                if cand_store.store_path.is_file():
-                    store = cand_store
-            except Exception:
-                store = None
+            stores: List[Any] = []
+            for store_path in iter_annotation_stores_in_dir(src_ann_dir):
+                try:
+                    stores.append(AnnotationStore(store_path))
+                except Exception:
+                    continue
 
             for idx, img_path_str in saved_by_idx.items():
+                if is_stopped is not None and is_stopped():
+                    break
                 img_path = Path(img_path_str)
                 dst_json = img_path.with_suffix(".json")
                 payload: Optional[Dict[str, Any]] = None
@@ -2051,21 +2114,17 @@ def materialize_selected_frames(
                                 break
                         except Exception:
                             continue
-                if payload is None and store is not None:
-                    try:
-                        rec = store.get_frame(int(idx))
-                        if isinstance(rec, dict) and rec.get("shapes"):
-                            payload = {
-                                "version": str(rec.get("version") or "5.0.1"),
-                                "flags": dict(rec.get("flags") or {}),
-                                "shapes": list(rec.get("shapes") or []),
-                                "imagePath": img_path.name,
-                                "imageData": None,
-                                "imageHeight": rec.get("imageHeight"),
-                                "imageWidth": rec.get("imageWidth"),
-                            }
-                    except Exception:
-                        payload = None
+                if payload is None and stores:
+                    for store in stores:
+                        try:
+                            rec = store.get_frame(int(idx))
+                            if isinstance(rec, dict) and is_labeled_frame_payload(
+                                rec, include_negative=True
+                            ):
+                                payload = _record_to_labelme_payload(rec)
+                                break
+                        except Exception:
+                            continue
                 if payload is not None:
                     payload["imagePath"] = img_path.name
                     payload["imageData"] = None
@@ -2097,7 +2156,9 @@ def materialize_selected_frames(
         if item.frame_index in saved_by_idx
     )
 
+    cancelled = bool(is_stopped is not None and is_stopped())
     manifest_file = out_root / EXTRACT_MANIFEST_FILENAME
+    manifest_path_str: Optional[str] = None if cancelled else str(manifest_file)
     result = FrameSelectionResult(
         video_path=str(vpath),
         task=base_result.task if base_result is not None else "general",
@@ -2122,7 +2183,7 @@ def materialize_selected_frames(
         ),
         selected_items=final_items,
         saved_paths=tuple(saved_files),
-        manifest_path=str(manifest_file),
+        manifest_path=manifest_path_str,
         embedding_cache_path=(
             base_result.embedding_cache_path if base_result is not None else None
         ),
@@ -2130,8 +2191,10 @@ def materialize_selected_frames(
             base_result.embedding_cache_hit if base_result is not None else False
         ),
         query_text=base_result.query_text if base_result is not None else None,
+        cancelled=cancelled,
     )
-    atomic_write_json(manifest_file, result.to_dict(), indent=2)
+    if not cancelled:
+        atomic_write_json(manifest_file, result.to_dict(), indent=2)
     return result
 
 

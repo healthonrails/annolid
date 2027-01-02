@@ -138,14 +138,15 @@ def _register_dataset_collection_subparsers(
         default="auto",
         help="How to handle mixed polygon+point annotations (default: auto).",
     )
-    yolo_p.add_argument(
+    vis_grp = yolo_p.add_mutually_exclusive_group()
+    vis_grp.add_argument(
         "--kpt-dims",
         type=int,
         choices=(2, 3),
-        default=3,
+        default=None,
         help="Keypoint dimensions for pose datasets: 3 includes visibility, 2 omits it (default: 3).",
     )
-    yolo_p.add_argument(
+    vis_grp.add_argument(
         "--no-visibility",
         action="store_true",
         help="Alias for --kpt-dims 2 (omit visibility flags from YOLO pose labels).",
@@ -311,11 +312,19 @@ def _register_pose_interop_subparsers(
         default=None,
         help="Drop keypoints with likelihood/score below this threshold.",
     )
-    import_pose_p.add_argument(
+    import_animal_grp = import_pose_p.add_mutually_exclusive_group()
+    import_animal_grp.add_argument(
         "--multi-animal",
+        dest="multi_animal",
         action="store_true",
         default=None,
         help="Hint multi-animal layout (auto-detected by default).",
+    )
+    import_animal_grp.add_argument(
+        "--single-animal",
+        dest="multi_animal",
+        action="store_false",
+        help="Force single-animal layout (auto-detected by default).",
     )
     import_pose_p.add_argument(
         "--instance-label",
@@ -337,12 +346,13 @@ def _register_pose_interop_subparsers(
         default=None,
         help="Optional filename prefix for output JSON files.",
     )
-    import_pose_p.add_argument(
+    sleap_inst_grp = import_pose_p.add_mutually_exclusive_group()
+    sleap_inst_grp.add_argument(
         "--user-only",
         action="store_true",
         help="For SLEAP .slp files, import user-labeled instances only (skip predictions).",
     )
-    import_pose_p.add_argument(
+    sleap_inst_grp.add_argument(
         "--keep-both-user-and-predicted",
         action="store_true",
         help="For SLEAP .slp files, keep predicted instances alongside user labels on the same frame.",
@@ -489,10 +499,19 @@ def _register_pose_interop_subparsers(
         action="store_true",
         help="Skip writing config.yaml for deeplabcut-project export.",
     )
-    export_pose_p.add_argument(
+    export_rec_grp = export_pose_p.add_mutually_exclusive_group()
+    export_rec_grp.add_argument(
         "--recursive",
+        dest="recursive",
         action="store_true",
-        help="Recursively scan subdirectories for LabelMe JSON files.",
+        default=None,
+        help="Recursively scan subdirectories for LabelMe JSON files (auto-detected by default).",
+    )
+    export_rec_grp.add_argument(
+        "--no-recursive",
+        dest="recursive",
+        action="store_false",
+        help="Only inspect the top-level directory for LabelMe JSON files.",
     )
     export_pose_p.set_defaults(_handler=resolve("_cmd_export_pose"))
 
@@ -532,8 +551,8 @@ def _register_frame_extraction_subparsers(
             "flow",
             "keyframes",
         ),
-        default="kmeans",
-        help="Frame selection algorithm (default: kmeans).",
+        default=None,
+        help="Frame selection algorithm (default: task preset — hybrid for pose/segmentation, kmeans for general).",
     )
     extract_frames_p.add_argument(
         "--features",
@@ -566,8 +585,8 @@ def _register_frame_extraction_subparsers(
     extract_frames_p.add_argument(
         "--num-frames",
         type=int,
-        default=50,
-        help="Number of frames to select/extract (-1 for all frames; default: 50).",
+        default=None,
+        help="Number of frames to select/extract (-1 for all frames; default: task preset — 40 pose, 25 segmentation, 50 general).",
     )
     extract_frames_p.add_argument(
         "--min-gap",
@@ -581,10 +600,19 @@ def _register_frame_extraction_subparsers(
         default=600,
         help="Maximum candidate frames evaluated during feature clustering (default: 600).",
     )
-    extract_frames_p.add_argument(
+    excl_grp = extract_frames_p.add_mutually_exclusive_group()
+    excl_grp.add_argument(
         "--exclude-labeled",
+        dest="exclude_labeled",
         action="store_true",
+        default=None,
         help="Exclude already-labeled frames (JSON + AnnotationStore) and seed diversity from them.",
+    )
+    excl_grp.add_argument(
+        "--no-exclude-labeled",
+        dest="exclude_labeled",
+        action="store_false",
+        help="Include already-labeled frames in the candidate pool.",
     )
     extract_frames_p.add_argument(
         "--annotation-dir",
@@ -596,10 +624,19 @@ def _register_frame_extraction_subparsers(
         action="store_true",
         help="Disable blur/dark-frame quality filtering.",
     )
-    extract_frames_p.add_argument(
+    bound_grp = extract_frames_p.add_mutually_exclusive_group()
+    bound_grp.add_argument(
         "--include-boundaries",
+        dest="include_boundaries",
         action="store_true",
+        default=None,
         help="Pin a sharp start anchor frame (recommended for VOS/segmentation).",
+    )
+    bound_grp.add_argument(
+        "--no-include-boundaries",
+        dest="include_boundaries",
+        action="store_false",
+        help="Disable start-anchor boundary pinning (overrides segmentation task preset).",
     )
     extract_frames_p.add_argument(
         "--no-extract",
@@ -1076,12 +1113,13 @@ def _register_annotation_ops_subparsers(
         action="store_true",
         help="Skip creating timestamped .bak backups before modifying files.",
     )
-    relabel_p.add_argument(
+    relabel_scope_grp = relabel_p.add_mutually_exclusive_group()
+    relabel_scope_grp.add_argument(
         "--no-json",
         action="store_true",
         help="Skip updating standalone LabelMe .json files.",
     )
-    relabel_p.add_argument(
+    relabel_scope_grp.add_argument(
         "--no-store",
         action="store_true",
         help="Skip updating *_annotations.ndjson stores.",

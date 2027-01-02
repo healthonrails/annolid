@@ -89,6 +89,7 @@ def _probe_audio_stream_metadata(
     ffprobe = _resolve_ffprobe_binary()
     if not ffprobe:
         return None, None
+    safe_path = str(Path(file_path).expanduser().resolve())
     cmd = [
         ffprobe,
         "-v",
@@ -99,16 +100,17 @@ def _probe_audio_stream_metadata(
         "stream=sample_rate,channels",
         "-of",
         "default=nw=1:nk=0",
-        file_path,
+        safe_path,
     ]
+    run_kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = 0x08000000
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = subprocess.run(cmd, timeout=timeout, check=False, **run_kwargs)
     except (OSError, subprocess.SubprocessError):
         return None, None
     if proc.returncode != 0 or not proc.stdout:
@@ -521,6 +523,10 @@ def _load_audio_ffmpeg(
     if not ffmpeg:
         raise AudioLoadError("ffmpeg was not found on PATH.")
 
+    sr_int = int(sample_rate)
+    if sr_int <= 0:
+        raise AudioLoadError(f"Invalid target sample rate: {sample_rate}")
+    safe_path = str(Path(file_path).expanduser().resolve())
     cmd = [
         ffmpeg,
         "-nostdin",
@@ -528,18 +534,25 @@ def _load_audio_ffmpeg(
         "-loglevel",
         "error",
         "-i",
-        file_path,
+        safe_path,
         "-vn",
         "-ac",
         str(int(channels)),
         "-ar",
-        str(int(sample_rate)),
+        str(sr_int),
         "-f",
         "f32le",
         "pipe:1",
     ]
+    popen_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = 0x08000000
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     except OSError as exc:  # pragma: no cover
         raise AudioLoadError(f"Failed to spawn ffmpeg: {exc}") from exc
 
@@ -549,6 +562,13 @@ def _load_audio_ffmpeg(
         proc.kill()
         out, err = proc.communicate()
         raise AudioLoadError("ffmpeg timed out while decoding audio.") from exc
+    except BaseException:
+        proc.kill()
+        try:
+            proc.communicate(timeout=1.0)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise
 
     if proc.returncode != 0:
         detail = (err or b"").decode("utf-8", errors="replace").strip()
@@ -601,7 +621,8 @@ class AudioBuffer:
         """
         data: np.ndarray
         sr: int
-        eff_fps = float(fps) if fps and fps > 0 else 29.97
+        raw_fps = float(fps) if fps is not None else 29.97
+        eff_fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0.0) else 29.97
         suffix = Path(file_path).suffix.lower()
 
         # Video containers are best handled by ffmpeg to avoid librosa's
@@ -752,7 +773,7 @@ class AudioBuffer:
                     )
 
         probed_sr, probed_ch = _probe_audio_stream_metadata(file_path)
-        if sample_rate is None:
+        if sample_rate is None or int(sample_rate) <= 0:
             target_sr = (
                 int(probed_sr)
                 if probed_sr and probed_sr > 0
@@ -777,27 +798,45 @@ class AudioBuffer:
             return 0.0
         return float(self.audio_data.shape[0]) / float(self.sample_rate)
 
+    def _valid_fps(self) -> Optional[float]:
+        if self.fps is None:
+            return None
+        try:
+            fps_val = float(self.fps)
+        except (TypeError, ValueError):
+            return None
+        return fps_val if (math.isfinite(fps_val) and fps_val > 0.0) else None
+
     def frame_to_sample_index(self, frame_index: int) -> int:
         frame_index = max(int(frame_index), 0)
-        if self.sample_rate <= 0 or not self.fps or float(self.fps) <= 0.0:
+        fps_val = self._valid_fps()
+        if self.sample_rate <= 0 or fps_val is None:
             return 0
-        samples = int(round(frame_index / float(self.fps) * self.sample_rate))
+        samples = int(round(frame_index / fps_val * self.sample_rate))
         return max(0, min(samples, int(self.audio_data.shape[0])))
 
     def time_to_frame_index(self, time_s: float) -> int:
-        if not self.fps or float(self.fps) <= 0.0:
+        fps_val = self._valid_fps()
+        if fps_val is None:
             return 0
-        return max(0, int(round(max(0.0, float(time_s)) * float(self.fps))))
+        val = float(time_s)
+        if not math.isfinite(val):
+            return 0
+        return max(0, int(round(max(0.0, val) * fps_val)))
 
     def frame_for_sample_index(self, sample_index: int) -> int:
-        if self.sample_rate <= 0 or not self.fps or float(self.fps) <= 0.0:
+        fps_val = self._valid_fps()
+        if self.sample_rate <= 0 or fps_val is None:
             return 0
         sec = max(0, int(sample_index)) / float(self.sample_rate)
-        return max(0, int(round(sec * float(self.fps))))
+        return max(0, int(round(sec * fps_val)))
 
     def samples_for_frame(self, frame_index: int) -> np.ndarray:
         start = self.frame_to_sample_index(frame_index)
-        duration_sec = 1.0 / float(self.fps) if self.fps and self.fps > 0 else 0.0
+        fps_val = self._valid_fps()
+        if self.sample_rate <= 0 or fps_val is None:
+            return self.audio_data[:0]
+        duration_sec = 1.0 / fps_val
         count = int(round(duration_sec * self.sample_rate))
         end = max(start, min(start + max(count, 0), int(self.audio_data.shape[0])))
         return self.audio_data[start:end]
@@ -812,24 +851,30 @@ class AudioBuffer:
     def slice_seconds(self, start_sec: float, end_sec: float) -> np.ndarray:
         if self.sample_rate <= 0:
             return self.audio_data[:0]
-        start = int(round(max(float(start_sec), 0.0) * self.sample_rate))
-        end = int(round(max(float(end_sec), 0.0) * self.sample_rate))
+        s_val = float(start_sec)
+        e_val = float(end_sec)
+        if not (math.isfinite(s_val) and math.isfinite(e_val)):
+            return self.audio_data[:0]
+        start = int(round(max(s_val, 0.0) * self.sample_rate))
+        end = int(round(max(e_val, 0.0) * self.sample_rate))
         start = max(0, min(start, int(self.audio_data.shape[0])))
         end = max(start, min(end, int(self.audio_data.shape[0])))
         return self.audio_data[start:end]
 
     def seconds_for_frame(self, frame_index: int) -> Optional[float]:
-        if not self.fps or self.fps <= 0:
+        fps_val = self._valid_fps()
+        if fps_val is None:
             return None
-        return float(max(int(frame_index), 0)) / float(self.fps)
+        return float(max(int(frame_index), 0)) / fps_val
 
     def frame_time_span(
         self, frame_index: int
     ) -> Tuple[Optional[float], Optional[float]]:
+        fps_val = self._valid_fps()
         start = self.seconds_for_frame(frame_index)
-        if start is None or not self.fps or self.fps <= 0:
+        if start is None or fps_val is None:
             return None, None
-        end = start + (1.0 / float(self.fps))
+        end = start + (1.0 / fps_val)
         return start, end
 
     def peak_dbfs(self) -> Optional[float]:
@@ -856,11 +901,15 @@ class AudioBuffer:
         """Compute instantaneous RMS level in dBFS around ``time_s``."""
         if self.sample_rate <= 0 or self.audio_data.size == 0:
             return None
-        total_dur = float(self.audio_data.shape[0]) / float(self.sample_rate)
-        if time_s < 0.0 or time_s > total_dur:
+        t_val = float(time_s)
+        w_val = float(window_s)
+        if not (math.isfinite(t_val) and math.isfinite(w_val)):
             return None
-        half = 0.5 * max(0.005, float(window_s))
-        seg = self.slice_seconds(max(0.0, time_s - half), min(total_dur, time_s + half))
+        total_dur = float(self.audio_data.shape[0]) / float(self.sample_rate)
+        if t_val < 0.0 or t_val > total_dur:
+            return None
+        half = 0.5 * max(0.005, w_val)
+        seg = self.slice_seconds(max(0.0, t_val - half), min(total_dur, t_val + half))
         if seg.size == 0:
             return None
         rms = float(np.sqrt(np.mean(np.square(seg, dtype=np.float64))))
@@ -889,25 +938,40 @@ def mix_synchronized_audio_buffers(
 ) -> Tuple[np.ndarray, int]:
     """Mix 1..N offset-aligned audio tracks into a single headroom-safe float32 buffer."""
     out_sr = max(8_000, int(target_sample_rate))
-    speed = max(0.05, min(16.0, float(playback_speed or 1.0)))
+    raw_speed = float(playback_speed) if playback_speed is not None else 1.0
+    if not math.isfinite(raw_speed) or raw_speed <= 0.0:
+        raw_speed = 1.0
+    speed = max(0.05, min(16.0, raw_speed))
+    raw_dur = float(duration_sec) if duration_sec is not None else None
     max_out_samples = (
-        max(0, int(round((float(duration_sec) / speed) * out_sr)))
-        if duration_sec is not None and duration_sec > 0
+        max(0, int(round((raw_dur / speed) * out_sr)))
+        if raw_dur is not None and math.isfinite(raw_dur) and raw_dur > 0.0
         else None
     )
+    prim_start = float(primary_start_sec)
+    if not math.isfinite(prim_start):
+        prim_start = 0.0
 
     prepared: List[Tuple[int, np.ndarray]] = []
     total_len = 0
 
     for track in tracks:
-        if track.muted or track.gain <= 0.0 or track.buffer is None:
+        gain_val = float(track.gain)
+        offset_val = float(track.offset_s)
+        if (
+            track.muted
+            or not math.isfinite(gain_val)
+            or gain_val <= 0.0
+            or not math.isfinite(offset_val)
+            or track.buffer is None
+        ):
             continue
         buf = track.buffer
         src_sr = int(buf.sample_rate)
         if src_sr <= 0 or buf.audio_data.size == 0:
             continue
 
-        cam_start_sec = float(primary_start_sec) + float(track.offset_s)
+        cam_start_sec = prim_start + offset_val
         if cam_start_sec >= 0.0:
             s0 = int(round(cam_start_sec * src_sr))
             if s0 >= int(buf.audio_data.shape[0]):

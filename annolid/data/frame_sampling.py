@@ -11,8 +11,10 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 import logging
 import math
+import os
 from pathlib import Path
 from statistics import median
+import tempfile
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -29,7 +31,54 @@ import numpy as np
 
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.core.media.video import CV2Video, read_capture_frame_bgr
+from annolid.datasets._utils import sanitize_filename_component
 from annolid.utils.atomic_io import atomic_write_json
+from annolid.utils.video_probe import open_video_capture, probe_capture_metadata
+
+_ALLOWED_IMAGE_FORMATS = frozenset({"png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp"})
+
+
+def _ensure_bgr_u8(frame: np.ndarray) -> Optional[np.ndarray]:
+    """Normalize a non-empty 2D/3D frame into contiguous 3-channel uint8 BGR."""
+    arr = np.asarray(frame)
+    if arr.size == 0 or arr.ndim not in (2, 3):
+        return None
+    if arr.dtype != np.uint8:
+        arr = np.clip(
+            np.nan_to_num(arr, nan=0.0, posinf=255.0, neginf=0.0), 0, 255
+        ).astype(np.uint8)
+    if arr.ndim == 2:
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    ch = int(arr.shape[2])
+    if ch == 1:
+        return cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2BGR)
+    if ch == 4:
+        return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    if ch >= 3:
+        return np.ascontiguousarray(arr[:, :, :3])
+    return None
+
+
+def _atomic_imwrite_frame(out_path: Path, frame: np.ndarray) -> bool:
+    """Atomically write an image frame to ``out_path`` via sibling temp file."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_path.suffix or ".png"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.stem}.",
+        suffix=f".tmp{suffix}",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        ok = bool(cv2.imwrite(str(tmp_path), frame))
+        if not ok:
+            return False
+        os.replace(tmp_path, out_path)
+        return True
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
 
 logger = logging.getLogger(__name__)
 
@@ -154,12 +203,17 @@ def select_uniform_frame_indices(
     n_total = max(0, int(total_frames))
     if n_total == 0:
         return []
-    lo = max(0, min(int(start_frame), n_total - 1))
-    hi = (
-        n_total - 1
-        if (end_frame is None or int(end_frame) < 0)
-        else max(lo, min(int(end_frame), n_total - 1))
-    )
+    raw_lo = int(start_frame)
+    if raw_lo >= n_total:
+        return []
+    lo = max(0, raw_lo)
+    if end_frame is None or int(end_frame) < 0:
+        hi = n_total - 1
+    else:
+        raw_hi = min(int(end_frame), n_total - 1)
+        if raw_hi < lo:
+            return []
+        hi = raw_hi
     span = hi - lo + 1
     if num_frames == -1 or num_frames >= span:
         return list(range(lo, hi + 1))
@@ -183,10 +237,13 @@ def _frame_visual_descriptor(
     frame_bgr: np.ndarray, *, resize_width: int = 48
 ) -> np.ndarray:
     """Compute a compact spatial appearance + edge descriptor for k-means diversity clustering."""
-    h, w = frame_bgr.shape[:2]
+    bgr = _ensure_bgr_u8(frame_bgr)
+    if bgr is None:
+        return np.zeros((1,), dtype=np.float32)
+    h, w = bgr.shape[:2]
     target_w = max(16, int(resize_width))
     target_h = max(16, int(round(h * (target_w / float(max(w, 1))))))
-    small = cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
@@ -201,13 +258,16 @@ def _frame_visual_descriptor(
 
 def _frame_quality_metrics(frame_bgr: np.ndarray) -> Tuple[float, float]:
     """Return ``(sharpness_laplacian_var, mean_luma_0_255)`` on a downsampled thumbnail."""
-    h, w = frame_bgr.shape[:2]
+    bgr = _ensure_bgr_u8(frame_bgr)
+    if bgr is None:
+        return 0.0, 0.0
+    h, w = bgr.shape[:2]
     scale_w = min(w, 160)
     if scale_w < w and w > 0:
         scale_h = max(16, int(round(h * (scale_w / float(w)))))
-        thumb = cv2.resize(frame_bgr, (scale_w, scale_h), interpolation=cv2.INTER_AREA)
+        thumb = cv2.resize(bgr, (scale_w, scale_h), interpolation=cv2.INTER_AREA)
     else:
-        thumb = frame_bgr
+        thumb = bgr
     gray = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
     lap = cv2.Laplacian(gray, cv2.CV_32F)
     sharpness = float(lap.var())
@@ -234,9 +294,22 @@ def _compute_foreground_visual_features(
 
     labs: List[np.ndarray] = []
     grays: List[np.ndarray] = []
+    ref_shape: Optional[Tuple[int, int]] = None
     for thumb in thumbnails_bgr:
-        labs.append(cv2.cvtColor(thumb, cv2.COLOR_BGR2LAB).astype(np.float32) / 255.0)
-        grays.append(cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0)
+        bgr = _ensure_bgr_u8(thumb)
+        if bgr is None:
+            if ref_shape is None:
+                bgr = np.zeros((32, 32, 3), dtype=np.uint8)
+            else:
+                bgr = np.zeros((ref_shape[0], ref_shape[1], 3), dtype=np.uint8)
+        if ref_shape is None:
+            ref_shape = (int(bgr.shape[0]), int(bgr.shape[1]))
+        elif bgr.shape[:2] != ref_shape:
+            bgr = cv2.resize(
+                bgr, (ref_shape[1], ref_shape[0]), interpolation=cv2.INTER_AREA
+            )
+        labs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32) / 255.0)
+        grays.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0)
 
     # Estimate static background from up to 40 evenly-spaced samples.
     bg_indices = select_uniform_frame_indices(n, min(n, 40))
@@ -293,6 +366,8 @@ def _normalize_feature_matrix(features: np.ndarray) -> np.ndarray:
         mat = mat.reshape(1, -1) if mat.size > 0 else mat.reshape(0, 0)
     if mat.shape[0] == 0 or mat.shape[1] == 0:
         return mat
+    if not np.isfinite(mat).all():
+        mat = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     safe_norms = np.where(norms > 1e-8, norms, 1.0)
     return (mat / safe_norms).astype(np.float32, copy=False)
@@ -306,24 +381,32 @@ def _kmeans_cluster_medoids(
     min_frame_gap: int = 0,
     max_iter: int = 25,
     seed: int = 42,
+    already_selected_rows: Sequence[int] = (),
 ) -> Tuple[List[int], np.ndarray, np.ndarray]:
     """Deterministic k-means++ returning ``(medoid_rows, labels, centroids)``."""
-    n_samples = int(features.shape[0])
-    if n_samples == 0 or k <= 0:
+    feat = np.asarray(features, dtype=np.float32)
+    if feat.ndim != 2 or feat.shape[0] == 0 or k <= 0:
         return [], np.zeros((0,), dtype=np.int32), np.zeros((0, 0), dtype=np.float32)
+    if not np.isfinite(feat).all():
+        feat = np.nan_to_num(feat, nan=0.0, posinf=0.0, neginf=0.0)
+    n_samples = int(feat.shape[0])
+    if frame_indices is not None and len(frame_indices) != n_samples:
+        raise ValueError(
+            f"frame_indices length ({len(frame_indices)}) must match features rows ({n_samples})."
+        )
     k_eff = min(int(k), n_samples)
     if k_eff >= n_samples:
         return (
             list(range(n_samples)),
             np.arange(n_samples, dtype=np.int32),
-            features.astype(np.float32, copy=True),
+            feat.astype(np.float32, copy=True),
         )
 
     rng = np.random.default_rng(int(seed))
-    centroids = np.empty((k_eff, features.shape[1]), dtype=np.float32)
+    centroids = np.empty((k_eff, feat.shape[1]), dtype=np.float32)
     first_idx = int(rng.integers(0, n_samples))
-    centroids[0] = features[first_idx]
-    min_sq_dist = np.sum((features - centroids[0]) ** 2, axis=1)
+    centroids[0] = feat[first_idx]
+    min_sq_dist = np.sum((feat - centroids[0]) ** 2, axis=1)
 
     for c_idx in range(1, k_eff):
         total = float(np.sum(min_sq_dist))
@@ -336,8 +419,8 @@ def _kmeans_cluster_medoids(
                 next_idx = int(rng.integers(0, n_samples))
             else:
                 next_idx = int(rng.choice(n_samples, p=probs / psum))
-        centroids[c_idx] = features[next_idx]
-        d_new = np.sum((features - centroids[c_idx]) ** 2, axis=1)
+        centroids[c_idx] = feat[next_idx]
+        d_new = np.sum((feat - centroids[c_idx]) ** 2, axis=1)
         min_sq_dist = np.minimum(min_sq_dist, d_new)
 
     labels = np.zeros(n_samples, dtype=np.int32)
@@ -347,22 +430,27 @@ def _kmeans_cluster_medoids(
         c_sq = np.sum(centroids * centroids, axis=1, keepdims=True).T
         for start in range(0, n_samples, chunk):
             end = min(start + chunk, n_samples)
-            f_chunk = features[start:end]
+            f_chunk = feat[start:end]
             f_sq = np.sum(f_chunk * f_chunk, axis=1, keepdims=True)
             dists = f_sq + c_sq - 2.0 * (f_chunk @ centroids.T)
             new_labels[start:end] = np.argmin(dists, axis=1)
         if np.array_equal(new_labels, labels):
             break
         labels = new_labels
+        reassigned_rows: set[int] = set()
         for c_idx in range(k_eff):
             members = np.where(labels == c_idx)[0]
             if members.size > 0:
-                centroids[c_idx] = np.mean(features[members], axis=0)
+                centroids[c_idx] = np.mean(feat[members], axis=0)
             else:
                 assigned_centroids = centroids[labels]
-                err = np.sum((features - assigned_centroids) ** 2, axis=1)
+                err = np.sum((feat - assigned_centroids) ** 2, axis=1)
+                if reassigned_rows:
+                    for r_idx in reassigned_rows:
+                        err[r_idx] = -1.0
                 farthest = int(np.argmax(err))
-                centroids[c_idx] = features[farthest]
+                reassigned_rows.add(farthest)
+                centroids[c_idx] = feat[farthest]
                 labels[farthest] = c_idx
 
     gap = max(0, int(min_frame_gap))
@@ -372,9 +460,13 @@ def _kmeans_cluster_medoids(
         else np.arange(n_samples, dtype=np.int64)
     )
 
+    preselected = {int(r) for r in already_selected_rows if 0 <= int(r) < n_samples}
     chosen: List[int] = []
-    chosen_set: set[int] = set()
-    chosen_frames: List[int] = []
+    chosen_set: set[int] = set(preselected)
+    gap_blocked = np.zeros(n_samples, dtype=bool)
+    if gap > 0 and preselected:
+        for r in preselected:
+            gap_blocked |= np.abs(fidx_arr - fidx_arr[r]) < gap
 
     # Process larger clusters first so major modes claim their best medoids.
     cluster_order = sorted(
@@ -385,15 +477,13 @@ def _kmeans_cluster_medoids(
         members = np.where(labels == c_idx)[0]
         if members.size == 0:
             continue
-        dists = np.sum((features[members] - centroids[c_idx]) ** 2, axis=1)
+        dists = np.sum((feat[members] - centroids[c_idx]) ** 2, axis=1)
         ranked = members[np.argsort(dists)]
         picked: Optional[int] = None
         for row in ranked.tolist():
             if row in chosen_set:
                 continue
-            if gap > 0 and any(
-                abs(int(fidx_arr[row]) - prev_f) < gap for prev_f in chosen_frames
-            ):
+            if gap > 0 and bool(gap_blocked[row]):
                 continue
             picked = int(row)
             break
@@ -405,19 +495,19 @@ def _kmeans_cluster_medoids(
         if picked is not None:
             chosen.append(picked)
             chosen_set.add(picked)
-            chosen_frames.append(int(fidx_arr[picked]))
+            if gap > 0:
+                gap_blocked |= np.abs(fidx_arr - fidx_arr[picked]) < gap
 
     if len(chosen) < k_eff:
         for idx in range(n_samples):
             if idx in chosen_set:
                 continue
-            if gap > 0 and any(
-                abs(int(fidx_arr[idx]) - prev_f) < gap for prev_f in chosen_frames
-            ):
+            if gap > 0 and bool(gap_blocked[idx]):
                 continue
             chosen.append(idx)
             chosen_set.add(idx)
-            chosen_frames.append(int(fidx_arr[idx]))
+            if gap > 0:
+                gap_blocked |= np.abs(fidx_arr - fidx_arr[idx]) < gap
             if len(chosen) >= k_eff:
                 break
 
@@ -483,10 +573,16 @@ def select_farthest_point_indices(
     if relevance_scores is not None and rel_w > 0.0:
         raw_rel = np.asarray(relevance_scores, dtype=np.float32).reshape(-1)
         if raw_rel.shape[0] == n_samples:
-            rmin = float(np.min(raw_rel))
-            rmax = float(np.max(raw_rel))
-            if rmax - rmin > 1e-6:
-                rel_norm = (raw_rel - rmin) / (rmax - rmin)
+            finite_mask = np.isfinite(raw_rel)
+            if np.any(finite_mask):
+                finite_vals = raw_rel[finite_mask]
+                rmin = float(np.min(finite_vals))
+                rmax = float(np.max(finite_vals))
+                safe_rel = np.where(finite_mask, raw_rel, rmin)
+                if rmax - rmin > 1e-6:
+                    rel_norm = (safe_rel - rmin) / (rmax - rmin)
+                else:
+                    rel_norm = np.zeros((n_samples,), dtype=np.float32)
             else:
                 rel_norm = np.zeros((n_samples,), dtype=np.float32)
 
@@ -644,7 +740,6 @@ def select_hybrid_frame_indices(
     k_rep = int(round(remaining_total * ratio))
     if remaining_total >= 2 and ratio > 0.0:
         k_rep = max(1, min(k_rep, remaining_total))
-    k_div = max(0, remaining_total - k_rep)
 
     cluster_labels = np.zeros((n_samples,), dtype=np.int32)
     if k_rep > 0:
@@ -655,6 +750,7 @@ def select_hybrid_frame_indices(
             min_frame_gap=min_frame_gap,
             max_iter=max_iter,
             seed=seed,
+            already_selected_rows=chosen,
         )
         for row in medoid_rows:
             if row not in chosen_set:
@@ -663,10 +759,10 @@ def select_hybrid_frame_indices(
                 role_by_row[row] = "representative"
 
     still_needed = max(0, target - len(chosen))
-    if still_needed > 0 or k_div > 0:
+    if still_needed > 0:
         extra_rows = select_farthest_point_indices(
             feat,
-            max(still_needed, k_div),
+            still_needed,
             frame_indices=frame_indices,
             seed_features=seed_features,
             already_selected_rows=chosen,
@@ -695,6 +791,7 @@ def select_flow_frame_indices(
     min_frame_gap: int = 5,
     resize_width: int = 160,
     backend: str = "farneback",
+    exclude_frames: Optional[set[int]] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     is_stopped: Optional[Callable[[], bool]] = None,
 ) -> Tuple[List[int], Dict[int, float]]:
@@ -710,13 +807,10 @@ def select_flow_frame_indices(
     if not vpath.is_file():
         raise FileNotFoundError(f"Video file not found: {vpath}")
 
-    cap = cv2.VideoCapture(str(vpath))
-    if not cap.isOpened():
-        cap.release()
-        raise RuntimeError(f"Unable to open video: {vpath}")
-
-    try:
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    with open_video_capture(vpath, cv2_module=cv2) as cap:
+        assert cap is not None
+        meta = probe_capture_metadata(cap, vpath, cv2_module=cv2)
+        total_frames = int(meta.frame_count)
         if total_frames <= 0:
             return [], {}
         lo = max(0, min(int(start_frame), total_frames - 1))
@@ -726,13 +820,19 @@ def select_flow_frame_indices(
             else max(lo, min(int(end_frame), total_frames - 1))
         )
         span = hi - lo + 1
+        excluded = {int(f) for f in exclude_frames} if exclude_frames else set()
         if num_frames == -1 or num_frames >= span:
-            return list(range(lo, hi + 1)), {}
+            all_in_range = list(range(lo, hi + 1))
+            if excluded:
+                filtered_all = [f for f in all_in_range if f not in excluded]
+                if filtered_all:
+                    all_in_range = filtered_all
+            return all_in_range, {}
         k = max(0, int(num_frames))
         if k == 0:
             return [], {}
 
-        cand_count = min(span, max(int(max_candidates), k * 4))
+        cand_count = min(span, max(int(max_candidates), (k + len(excluded)) * 4))
         candidate_indices = select_uniform_frame_indices(
             total_frames, cand_count, start_frame=lo, end_frame=hi
         )
@@ -746,12 +846,13 @@ def select_flow_frame_indices(
         total_cand = max(1, len(candidate_indices))
         target_w = max(48, int(resize_width))
 
-        def _downscale_gray(raw_frame: np.ndarray) -> np.ndarray:
-            h, w = raw_frame.shape[:2]
+        def _downscale_gray(raw_frame: np.ndarray) -> Optional[np.ndarray]:
+            bgr = _ensure_bgr_u8(raw_frame)
+            if bgr is None:
+                return None
+            h, w = bgr.shape[:2]
             target_h = max(32, int(round(h * (target_w / float(max(w, 1))))))
-            small = cv2.resize(
-                raw_frame, (target_w, target_h), interpolation=cv2.INTER_AREA
-            )
+            small = cv2.resize(bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
             return to_grayscale(small)
 
         for i, fidx in enumerate(candidate_indices):
@@ -768,6 +869,7 @@ def select_flow_frame_indices(
                         expected_next=next_expected,
                         max_forward_grab_skip=CV2Video._MAX_FORWARD_GRAB_SKIP,
                         grab_skip_disabled=grab_skip_disabled,
+                        should_cancel=is_stopped,
                     )
                 )
                 if ret_p and prev_raw is not None:
@@ -780,10 +882,13 @@ def select_flow_frame_indices(
                 expected_next=next_expected,
                 max_forward_grab_skip=CV2Video._MAX_FORWARD_GRAB_SKIP,
                 grab_skip_disabled=grab_skip_disabled,
+                should_cancel=is_stopped,
             )
             if not ret or frame is None:
                 continue
             gray = _downscale_gray(frame)
+            if gray is None:
+                continue
             if prev_gray is not None and prev_gray.shape == gray.shape:
                 flow = compute_optical_flow_field(
                     prev_gray,
@@ -816,6 +921,10 @@ def select_flow_frame_indices(
 
         if not scored:
             return [], {}
+        if excluded:
+            unlabeled_scored = [item for item in scored if item[1] not in excluded]
+            if unlabeled_scored:
+                scored = unlabeled_scored
         scored.sort(key=lambda item: (-item[0], item[1]))
         gap = max(0, int(min_frame_gap))
         selected: List[int] = []
@@ -834,8 +943,6 @@ def select_flow_frame_indices(
                     if len(selected) >= k:
                         break
         return sorted(selected), motion_by_frame
-    finally:
-        cap.release()
 
 
 def select_keyframe_indices(
@@ -851,15 +958,14 @@ def select_keyframe_indices(
     vpath = Path(video_path).expanduser().resolve()
     if not vpath.is_file():
         raise FileNotFoundError(f"Video file not found: {vpath}")
+    if max_frames is not None and int(max_frames) <= 0:
+        return []
 
-    cap = cv2.VideoCapture(str(vpath))
-    try:
-        if not cap.isOpened():
-            raise RuntimeError(f"Unable to open video: {vpath}")
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    finally:
-        cap.release()
+    with open_video_capture(vpath, cv2_module=cv2) as cap:
+        assert cap is not None
+        meta = probe_capture_metadata(cap, vpath, cv2_module=cv2)
+        total_frames = int(meta.frame_count)
+        fps = float(meta.fps)
 
     if total_frames <= 0:
         return []
@@ -879,6 +985,8 @@ def select_keyframe_indices(
     if times and fps > 0.0:
         seen: set[int] = set()
         for ts in times:
+            if not math.isfinite(float(ts)) or float(ts) < 0.0:
+                continue
             fidx = int(round(float(ts) * fps))
             if lo <= fidx <= hi and fidx not in seen:
                 seen.add(fidx)
@@ -938,6 +1046,8 @@ def discover_labeled_frame_indices(
 
     # 1. Per-frame disk LabelMe JSONs (disk seeds always take precedence over NDJSON).
     for json_path in sorted(folder.glob("*.json")):
+        if not json_path.is_file():
+            continue
         name_lower = json_path.name.lower()
         if name_lower in _IGNORED_JSON_NAMES or is_non_labelme_json(json_path):
             continue
@@ -959,6 +1069,11 @@ def discover_labeled_frame_indices(
     for store_path in iter_annotation_stores_in_dir(folder):
         try:
             store = AnnotationStore(store_path)
+            if not require_shapes and hasattr(store, "iter_frame_numbers_fast"):
+                for fidx in store.iter_frame_numbers_fast():
+                    if int(fidx) not in disk_frame_indices:
+                        labeled.add(int(fidx))
+                continue
             for fidx, record in store.iter_records().items():
                 if int(fidx) in disk_frame_indices:
                     continue
@@ -988,17 +1103,17 @@ def select_kmeans_frame_indices(
     max_iter: int = 25,
     seed: int = 42,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    is_stopped: Optional[Callable[[], bool]] = None,
 ) -> List[int]:
     """Select visually diverse frames from a video via k-means++ clustering."""
     vpath = Path(video_path).expanduser().resolve()
     if not vpath.is_file():
         raise FileNotFoundError(f"Video file not found: {vpath}")
 
-    cap = cv2.VideoCapture(str(vpath))
-    try:
-        if not cap.isOpened():
-            raise RuntimeError(f"Unable to open video: {vpath}")
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    with open_video_capture(vpath, cv2_module=cv2) as cap:
+        assert cap is not None
+        meta = probe_capture_metadata(cap, vpath, cv2_module=cv2)
+        total_frames = int(meta.frame_count)
         if total_frames <= 0:
             return []
         lo = max(0, min(int(start_frame), total_frames - 1))
@@ -1027,12 +1142,15 @@ def select_kmeans_frame_indices(
         grab_skip_disabled = False
         total_cand = max(1, len(candidate_indices))
         for i, fidx in enumerate(candidate_indices):
+            if is_stopped is not None and is_stopped():
+                break
             ret, frame, next_expected, grab_skip_disabled = read_capture_frame_bgr(
                 cap,
                 fidx,
                 expected_next=next_expected,
                 max_forward_grab_skip=CV2Video._MAX_FORWARD_GRAB_SKIP,
                 grab_skip_disabled=grab_skip_disabled,
+                should_cancel=is_stopped,
             )
             if not ret or frame is None:
                 continue
@@ -1063,8 +1181,6 @@ def select_kmeans_frame_indices(
             feat_matrix, k, max_iter=max_iter, seed=seed
         )
         return sorted(valid_indices[r] for r in medoid_rows)
-    finally:
-        cap.release()
 
 
 def _resolve_frame_bounds(
@@ -1073,17 +1189,30 @@ def _resolve_frame_bounds(
     start_seconds: Optional[float],
     end_seconds: Optional[float],
 ) -> Tuple[int, int, int]:
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    meta = probe_capture_metadata(cap, "", cv2_module=cv2)
+    total_frames = int(meta.frame_count)
+    fps = float(meta.fps)
     if total_frames <= 0:
         return 0, 0, 0
     lo = 0
     hi = total_frames - 1
     if fps > 0.0:
         if start_seconds is not None:
-            lo = max(0, min(int(round(float(start_seconds) * fps)), total_frames - 1))
+            s_val = float(start_seconds)
+            if not math.isfinite(s_val):
+                raise ValueError(
+                    f"start_seconds must be finite, got {start_seconds!r}."
+                )
+            lo = max(0, min(int(round(s_val * fps)), total_frames - 1))
         if end_seconds is not None:
-            hi = max(lo, min(int(round(float(end_seconds) * fps)), total_frames - 1))
+            e_val = float(end_seconds)
+            if not math.isfinite(e_val):
+                raise ValueError(f"end_seconds must be finite, got {end_seconds!r}.")
+            hi = max(lo, min(int(round(e_val * fps)), total_frames - 1))
+    elif start_seconds is not None or end_seconds is not None:
+        logger.warning(
+            "Video FPS is unavailable (<=0); ignoring start_seconds/end_seconds bounds."
+        )
     return total_frames, lo, hi
 
 
@@ -1096,40 +1225,63 @@ def _write_selected_frames(
     filename_prefix: Optional[str] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     progress_start: float = 0.0,
+    is_stopped: Optional[Callable[[], bool]] = None,
+    overwrite: bool = True,
 ) -> Tuple[List[int], List[str]]:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    prefix = (filename_prefix or video_path.stem).replace(" ", "_")
-    ext = str(image_format or "png").lstrip(".").lower() or "png"
+    out_root = output_dir.expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    raw_prefix = (filename_prefix or video_path.stem).replace(" ", "_")
+    prefix = sanitize_filename_component(raw_prefix, fallback="frame")
+    ext = str(image_format or "png").strip().lstrip(".").lower() or "png"
+    if ext not in _ALLOWED_IMAGE_FORMATS:
+        raise ValueError(
+            f"Unsupported image_format {image_format!r}. "
+            f"Expected one of: {', '.join(sorted(_ALLOWED_IMAGE_FORMATS))}."
+        )
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Unable to open video: {video_path}")
     saved_indices: List[int] = []
     saved_paths: List[str] = []
-    try:
+    with open_video_capture(video_path, cv2_module=cv2) as cap:
+        assert cap is not None
         next_expected: Optional[int] = 0
         grab_skip_disabled = False
         sorted_indices = sorted({int(i) for i in indices if int(i) >= 0})
         total = max(1, len(sorted_indices))
         for i, idx in enumerate(sorted_indices):
+            if is_stopped is not None and is_stopped():
+                break
+            out_path = (out_root / f"{prefix}_{idx:09d}.{ext}").resolve()
+            if out_path == out_root or out_root not in out_path.parents:
+                raise ValueError(
+                    f"Output frame path escapes target directory: {out_path}"
+                )
+            if not overwrite and out_path.is_file():
+                saved_indices.append(idx)
+                saved_paths.append(str(out_path))
+                if progress_callback is not None:
+                    pct = progress_start + (100.0 - progress_start) * (i + 1) / float(
+                        total
+                    )
+                    progress_callback(
+                        pct, f"Kept existing frame {idx} ({i + 1}/{total})"
+                    )
+                continue
             ret, frame, next_expected, grab_skip_disabled = read_capture_frame_bgr(
                 cap,
                 idx,
                 expected_next=next_expected,
                 max_forward_grab_skip=CV2Video._MAX_FORWARD_GRAB_SKIP,
                 grab_skip_disabled=grab_skip_disabled,
+                should_cancel=is_stopped,
             )
             if not ret or frame is None:
                 continue
-            out_path = output_dir / f"{prefix}_{idx:09d}.{ext}"
-            if cv2.imwrite(str(out_path), frame):
+            if _atomic_imwrite_frame(out_path, frame):
                 saved_indices.append(idx)
                 saved_paths.append(str(out_path))
             if progress_callback is not None:
                 pct = progress_start + (100.0 - progress_start) * (i + 1) / float(total)
                 progress_callback(pct, f"Saved frame {idx} ({i + 1}/{total})")
-    finally:
-        cap.release()
     return saved_indices, saved_paths
 
 
@@ -1209,15 +1361,11 @@ def extract_frames_smart(
             saved_paths=sel.saved_paths,
         )
 
-    cap = cv2.VideoCapture(str(vpath))
-    if not cap.isOpened():
-        raise RuntimeError(f"Unable to open video: {vpath}")
-    try:
+    with open_video_capture(vpath, cv2_module=cv2) as cap:
+        assert cap is not None
         total_frames, lo, hi = _resolve_frame_bounds(
             cap, start_seconds=start_seconds, end_seconds=end_seconds
         )
-    finally:
-        cap.release()
 
     if total_frames <= 0:
         return FrameExtractionResult(
@@ -1400,20 +1548,46 @@ def score_pose_outlier_frames(
         dataset.frames, key=lambda f: (int(f.video_index), int(f.frame_index))
     )
 
+    if not math.isfinite(float(min_confidence)):
+        raise ValueError(f"min_confidence must be finite, got {min_confidence!r}.")
+    if jump_threshold_px is not None and (
+        not math.isfinite(float(jump_threshold_px)) or float(jump_threshold_px) < 0.0
+    ):
+        raise ValueError(
+            f"jump_threshold_px must be a finite non-negative number, got {jump_threshold_px!r}."
+        )
+    if (
+        not math.isfinite(float(jump_mad_multiplier))
+        or float(jump_mad_multiplier) < 0.0
+    ):
+        raise ValueError(
+            f"jump_mad_multiplier must be finite and non-negative, got {jump_mad_multiplier!r}."
+        )
+    if not (
+        math.isfinite(float(max_edge_stretch_ratio))
+        and math.isfinite(float(min_edge_shrink_ratio))
+    ):
+        raise ValueError("Edge stretch/shrink ratios must be finite numbers.")
+
     # Pass 1: Collect per-(video, instance, keypoint) trajectories and per-edge lengths.
-    kp_series: Dict[Tuple[int, str, str], List[Tuple[int, float, float]]] = defaultdict(
-        list
+    # Disambiguate repeated instance names within the same frame by occurrence index so
+    # multiple animals sharing a label never fabricate cross-animal jump spikes.
+    kp_series: Dict[Tuple[int, str, int, str], List[Tuple[int, float, float]]] = (
+        defaultdict(list)
     )
     edge_lengths: Dict[Tuple[str, str], List[float]] = defaultdict(list)
 
     for frame in sorted_frames:
         vid = int(frame.video_index)
         fidx = int(frame.frame_index)
+        name_occ_counter: Dict[str, int] = defaultdict(int)
         for inst_i, inst in enumerate(frame.instances):
             inst_key = str(inst.instance_name or f"instance_{inst_i}")
+            occ = name_occ_counter[inst_key]
+            name_occ_counter[inst_key] = occ + 1
             for kp_name, pt in inst.keypoints.items():
                 if pt.is_valid and int(pt.visibility) > 0:
-                    kp_series[(vid, inst_key, kp_name)].append(
+                    kp_series[(vid, inst_key, occ, kp_name)].append(
                         (fidx, float(pt.x), float(pt.y))
                     )
             for a, b in edges:
@@ -1439,7 +1613,7 @@ def score_pose_outlier_frames(
 
     # Compute per-frame keypoint jumps.
     frame_jumps: Dict[Tuple[int, int], List[Tuple[str, float]]] = defaultdict(list)
-    for (vid, inst_key, kp_name), pts in kp_series.items():
+    for (vid, inst_key, _occ, kp_name), pts in kp_series.items():
         if len(pts) < 2:
             continue
         speeds: List[Tuple[int, float]] = []
@@ -1594,8 +1768,12 @@ def select_diverse_outlier_frames(
     if k == 0:
         return []
     gap = max(0, int(min_frame_gap))
+    ranked = sorted(
+        scored_frames,
+        key=lambda item: (-item.total_score, item.video_index, item.frame_index),
+    )
     selected: List[OutlierFrameScore] = []
-    for item in scored_frames:
+    for item in ranked:
         if item.total_score < float(min_score):
             continue
         if any(
@@ -1639,11 +1817,12 @@ def extract_pose_outlier_frames(
     vpath = Path(video_path).expanduser().resolve()
     if not vpath.is_file():
         raise FileNotFoundError(f"Video file not found: {vpath}")
-    out_root = (
-        Path(output_dir).expanduser().resolve()
-        if output_dir is not None and str(output_dir).strip()
-        else vpath.with_suffix("")
-    )
+    if output_dir is not None and str(output_dir).strip():
+        out_root = Path(output_dir).expanduser().resolve()
+    elif extract_images:
+        out_root = vpath.parent / f"{vpath.stem.replace(' ', '_')}_outliers"
+    else:
+        out_root = vpath.with_suffix("")
     if extract_images:
         out_root.mkdir(parents=True, exist_ok=True)
 
@@ -1663,6 +1842,39 @@ def extract_pose_outlier_frames(
             source_format=source_format,
             video_path=vpath,
             pose_schema=pose_schema,
+        )
+
+    # Filter multi-video pose datasets to the single video_index matching ``vpath``
+    # so frames from other videos are never paired with ``vpath`` pixels.
+    video_indices_present = sorted({int(f.video_index) for f in dataset.frames})
+    if len(video_indices_present) > 1:
+        target_vid_idx = video_indices_present[0]
+        for v_idx, raw_vp in dict(dataset.video_paths or {}).items():
+            try:
+                if (
+                    Path(raw_vp).expanduser().resolve() == vpath
+                    or Path(raw_vp).name == vpath.name
+                ):
+                    target_vid_idx = int(v_idx)
+                    break
+            except OSError:
+                continue
+        logger.warning(
+            "Pose dataset contains %d videos; restricting outlier extraction to video_index=%d (%s).",
+            len(video_indices_present),
+            target_vid_idx,
+            vpath.name,
+        )
+        dataset = PoseDataset(
+            frames=[f for f in dataset.frames if int(f.video_index) == target_vid_idx],
+            keypoints=list(dataset.keypoints),
+            edges=list(dataset.edges),
+            symmetry_pairs=list(dataset.symmetry_pairs),
+            instances=list(dataset.instances),
+            scorer=dataset.scorer,
+            multi_animal=dataset.multi_animal,
+            source_format=dataset.source_format,
+            video_paths={target_vid_idx: str(vpath)},
         )
 
     schema = _resolve_pose_schema_for_dataset(dataset, pose_schema, src_path_obj)
@@ -1701,7 +1913,6 @@ def extract_pose_outlier_frames(
             pose_schema_path=None,
         )
 
-    selected_keys = {(item.video_index, item.frame_index) for item in selected}
     selected_indices = [item.frame_index for item in selected]
 
     saved_idx, saved_images = _write_selected_frames(
@@ -1710,19 +1921,22 @@ def extract_pose_outlier_frames(
         selected_indices,
         image_format="png",
         filename_prefix=vpath.stem,
+        overwrite=overwrite,
     )
+    saved_idx_set = set(saved_idx)
     saved_img_by_idx = {
         idx: Path(path).name for idx, path in zip(saved_idx, saved_images)
     }
+    selected = [item for item in selected if int(item.frame_index) in saved_idx_set]
+    selected_keys = {(item.video_index, item.frame_index) for item in selected}
 
     frame_to_image: Dict[Tuple[int, int], str] = {}
     frame_to_wh: Dict[Tuple[int, int], Tuple[int, int]] = {}
-    cap = cv2.VideoCapture(str(vpath))
-    try:
-        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    finally:
-        cap.release()
+    with open_video_capture(vpath, cv2_module=cv2) as cap:
+        assert cap is not None
+        meta = probe_capture_metadata(cap, vpath, cv2_module=cv2)
+        vid_w = int(meta.width)
+        vid_h = int(meta.height)
 
     subset_frames: List[PoseFrame] = []
     for frame in dataset.frames:
@@ -1730,17 +1944,18 @@ def extract_pose_outlier_frames(
         if key not in selected_keys:
             continue
         img_name = saved_img_by_idx.get(int(frame.frame_index))
-        if img_name:
-            frame_to_image[key] = img_name
-            frame_to_wh[key] = (
-                int(frame.image_width or vid_w),
-                int(frame.image_height or vid_h),
-            )
+        if not img_name:
+            continue
+        frame_to_image[key] = img_name
+        frame_to_wh[key] = (
+            int(frame.image_width or vid_w),
+            int(frame.image_height or vid_h),
+        )
         subset_frames.append(
             PoseFrame(
                 frame_index=frame.frame_index,
                 instances=list(frame.instances) if include_predictions else [],
-                image_path=img_name or frame.image_path,
+                image_path=img_name,
                 image_width=int(frame.image_width or vid_w) or None,
                 image_height=int(frame.image_height or vid_h) or None,
                 video_index=frame.video_index,
@@ -1785,5 +2000,6 @@ def extract_pose_outlier_frames(
         manifest_path=str(manifest_path),
         pose_schema_path=schema_out,
     )
-    atomic_write_json(manifest_path, result.to_dict(), indent=2)
+    if overwrite or not manifest_path.exists():
+        atomic_write_json(manifest_path, result.to_dict(), indent=2)
     return result

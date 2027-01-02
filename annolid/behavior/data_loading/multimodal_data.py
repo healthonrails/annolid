@@ -1,40 +1,50 @@
+from __future__ import annotations
+
+import argparse
 import json
-from typing import List, Dict, Any
+import logging
+from pathlib import Path
+from typing import Any, Dict, List
+
+logger = logging.getLogger(__name__)
 
 
-def load_jsonl(file_path: str) -> List[Dict[str, Any]]:
-    """
-    Load a JSONL file and return a list of dictionaries.
-
-    Args:
-        file_path (str): Path to the JSONL file.
-
-    Returns:
-        List[Dict[str, Any]]: List of data entries as dictionaries.
-    """
-    try:
-        with open(file_path, "r", encoding="utf-8") as file:
-            return [json.loads(line) for line in file if line.strip()]
-    except FileNotFoundError:
-        print(f"Error: File not found at {file_path}")
-        return []
-    except json.JSONDecodeError:
-        print("Error: Failed to decode JSON. Please check the file format.")
-        return []
+def load_jsonl(file_path: str | Path) -> List[Dict[str, Any]]:
+    """Load a JSONL file and return a list of dictionary entries."""
+    path = Path(file_path)
+    entries: List[Dict[str, Any]] = []
+    with path.open("r", encoding="utf-8-sig") as file:
+        for line_no, raw_line in enumerate(file, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Malformed JSON on line {line_no} of {path}: {exc}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    f"Expected JSON object on line {line_no} of {path}, got {type(parsed).__name__}."
+                )
+            entries.append(parsed)
+    return entries
 
 
 def transform_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Transform a single entry to the desired format, adding a <video> token in the user's message.
-
-    Args:
-        entry (Dict[str, Any]): Original data entry.
-
-    Returns:
-        Dict[str, Any]: Transformed data entry with <video> token.
-    """
-    query = str(entry.get("query") or "")
-    content = query if query.lstrip().startswith("<video>") else f"<video> {query}"
+    """Transform a single entry into chat-video format with a ``<video>`` token."""
+    if not isinstance(entry, dict):
+        raise ValueError(f"Expected dict entry, got {type(entry).__name__}.")
+    if "response" not in entry or "videos" not in entry:
+        raise ValueError("Entry must include both 'response' and 'videos' fields.")
+    query = str(entry.get("query") or "").strip()
+    if not query:
+        content = "<video>"
+    elif query.startswith("<video>"):
+        content = query
+    else:
+        content = f"<video> {query}"
     return {
         "messages": [
             {"content": content, "role": "user"},
@@ -45,59 +55,45 @@ def transform_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def transform_dataset(dataset: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Transform a dataset to the desired format.
-
-    Args:
-        dataset (List[Dict[str, Any]]): Original dataset.
-
-    Returns:
-        List[Dict[str, Any]]: Transformed dataset.
-    """
+    """Transform a dataset to chat-video format."""
     return [transform_entry(entry) for entry in dataset]
 
 
-def save_json(data: List[Dict[str, Any]], file_path: str) -> None:
-    """
-    Save a list of dictionaries to a JSON file.
+def save_json(data: List[Dict[str, Any]], file_path: str | Path) -> Path:
+    """Atomically save a list of dictionaries to a JSON file."""
+    from annolid.utils.atomic_io import atomic_write_json
 
-    Args:
-        data (List[Dict[str, Any]]): Data to save.
-        file_path (str): Path to the output JSON file.
-    """
-    try:
-        from annolid.utils.atomic_io import atomic_write_json
-
-        atomic_write_json(file_path, data, indent=2)
-        print(f"Transformed dataset saved to {file_path}")
-    except OSError:
-        print(f"Error: Unable to save file at {file_path}")
+    out_path = Path(file_path)
+    atomic_write_json(out_path, data, indent=2)
+    logger.info("Transformed dataset saved to %s", out_path)
+    return out_path
 
 
-def main(input_path: str, output_path: str) -> None:
-    """
-    Main function to load, transform, and save the dataset.
-
-    Args:
-        input_path (str): Path to the input JSONL file.
-        output_path (str): Path to the output JSON file.
-    """
-    # Load dataset
+def main(input_path: str | Path, output_path: str | Path) -> None:
+    """Load, transform, and atomically save a multimodal JSONL dataset."""
     dataset = load_jsonl(input_path)
     if not dataset:
+        logger.warning("No entries found in %s; skipping write.", input_path)
         return
-
-    # Transform dataset
     transformed_data = transform_dataset(dataset)
-
-    # Save transformed dataset
     save_json(transformed_data, output_path)
 
 
 if __name__ == "__main__":
-    # Paths to input and output files
-    input_path = "train_video_annotations.jsonl"
-    output_path = "transformed_train_video_annotations.json"
-
-    # Run the main process
-    main(input_path, output_path)
+    parser = argparse.ArgumentParser(
+        description="Convert behavior JSONL annotations into multimodal chat JSON."
+    )
+    parser.add_argument(
+        "input_path",
+        nargs="?",
+        default="train_video_annotations.jsonl",
+        help="Path to input JSONL file.",
+    )
+    parser.add_argument(
+        "output_path",
+        nargs="?",
+        default="transformed_train_video_annotations.json",
+        help="Path to output JSON file.",
+    )
+    cli_args = parser.parse_args()
+    main(cli_args.input_path, cli_args.output_path)

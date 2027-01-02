@@ -11,7 +11,7 @@ into three synchronized training formats:
    both animal identities and body parts.
 2. **COCO Instance Segmentation JSON** (``annotations/{train,val}.json``) with
    polygon segmentations, bounding boxes, and areas.
-3. **Dense per-instance semantic part maps** (``semantic_part_masks/*.png``)
+3. **Dense per-instance semantic part maps** (``semantic_masks/{split}/*.png``)
    encoding canonical anatomical part IDs (``0=bg, 1=head, 2=snout, 3=ear,
    4=torso, 5=tail``) alongside parent ``track_id`` masks for temporal VOS
    body-part segmentation models (e.g. Compressed Cutie-BodyPartSeg).
@@ -70,6 +70,18 @@ HIERARCHICAL_SEG_CLASSES: Tuple[str, ...] = (
 HIERARCHICAL_CLASS_TO_ID: Dict[str, int] = {
     name: idx for idx, name in enumerate(HIERARCHICAL_SEG_CLASSES)
 }
+_KNOWN_BODY_PART_NAMES: frozenset[str] = frozenset(
+    set(SEMANTIC_PART_NAMES[1:]) | set(SIM_FINE_ID_TO_NAME.values())
+)
+
+
+def _ensure_2d_mask(mask: np.ndarray, *, name: str) -> np.ndarray:
+    arr = np.asarray(mask)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[:, :, 0]
+    if arr.ndim != 2:
+        raise ValueError(f"{name} must be a 2D array, got shape {arr.shape}.")
+    return arr
 
 
 @dataclass(frozen=True)
@@ -112,8 +124,14 @@ def expand_snout_muzzle_mask(
     ``head_mask`` centered on the rhinarium tip (or, if the rhinarium is
     occluded, the anterior 22% of ``head_mask`` farthest from ``torso_mask``).
     """
-    snout_b = np.asarray(snout_tip_mask, dtype=bool)
-    head_b = np.asarray(head_mask, dtype=bool)
+    snout_b = _ensure_2d_mask(snout_tip_mask, name="snout_tip_mask").astype(
+        bool, copy=False
+    )
+    head_b = _ensure_2d_mask(head_mask, name="head_mask").astype(bool, copy=False)
+    if snout_b.shape != head_b.shape:
+        raise ValueError(
+            f"snout_tip_mask shape {snout_b.shape} does not match head_mask shape {head_b.shape}."
+        )
     head_or_snout = head_b | snout_b
     h_area = int(np.count_nonzero(head_or_snout))
     if h_area < 6:
@@ -138,22 +156,26 @@ def expand_snout_muzzle_mask(
 
     # Fallback when rhinarium tip is occluded (e.g., head tilted down):
     # anterior 22% of head pixels along torso -> head direction
-    if torso_mask is not None and int(np.count_nonzero(torso_mask)) >= 12:
-        ty, tx = np.nonzero(torso_mask)
-        hy, hx = np.nonzero(head_b)
-        fwd = np.array(
-            [float(hx.mean() - tx.mean()), float(hy.mean() - ty.mean())],
-            dtype=np.float64,
+    if torso_mask is not None:
+        torso_b = _ensure_2d_mask(torso_mask, name="torso_mask").astype(
+            bool, copy=False
         )
-        nrm = float(np.linalg.norm(fwd))
-        if nrm > 2.0:
-            fwd /= nrm
-            proj = hx.astype(np.float64) * fwd[0] + hy.astype(np.float64) * fwd[1]
-            thresh = float(np.percentile(proj, 78.0))
-            keep = proj >= thresh
-            out = np.zeros_like(snout_b, dtype=bool)
-            out[hy[keep], hx[keep]] = True
-            return out
+        if torso_b.shape == head_b.shape and int(np.count_nonzero(torso_b)) >= 12:
+            ty, tx = np.nonzero(torso_b)
+            hy, hx = np.nonzero(head_b)
+            fwd = np.array(
+                [float(hx.mean() - tx.mean()), float(hy.mean() - ty.mean())],
+                dtype=np.float64,
+            )
+            nrm = float(np.linalg.norm(fwd))
+            if nrm > 2.0:
+                fwd /= nrm
+                proj = hx.astype(np.float64) * fwd[0] + hy.astype(np.float64) * fwd[1]
+                thresh = float(np.percentile(proj, 78.0))
+                keep = proj >= thresh
+                out = np.zeros_like(snout_b, dtype=bool)
+                out[hy[keep], hx[keep]] = True
+                return out
 
     return snout_b
 
@@ -175,23 +197,29 @@ def fine_id_map_to_semantic_parts(
     - ``fine_id in {5, 6}`` (neck, torso) + optional limbs ``{7..10}`` -> ``4`` (torso)
     - ``fine_id == 11`` (tail) -> ``5`` (tail)
     """
-    sem = np.zeros(fine_map.shape[:2], dtype=np.uint8)
+    track_2d = _ensure_2d_mask(track_map, name="track_map")
+    fine_2d = _ensure_2d_mask(fine_map, name="fine_map")
+    if track_2d.shape != fine_2d.shape:
+        raise ValueError(
+            f"track_map shape {track_2d.shape} does not match fine_map shape {fine_2d.shape}."
+        )
+    sem = np.zeros(fine_2d.shape, dtype=np.uint8)
     track_ids = (
         [int(target_track_id)]
         if target_track_id is not None
-        else [int(t) for t in np.unique(track_map) if int(t) > 0]
+        else [int(t) for t in np.unique(track_2d) if int(t) > 0]
     )
     for tid in track_ids:
-        fg = track_map == tid
+        fg = track_2d == tid
         if not np.any(fg):
             continue
-        head_m = fg & (fine_map == 1)
-        snout_m = fg & (fine_map == 2)
-        ear_m = fg & ((fine_map == 3) | (fine_map == 4))
-        torso_m = fg & ((fine_map == 5) | (fine_map == 6))
+        head_m = fg & (fine_2d == 1)
+        snout_m = fg & (fine_2d == 2)
+        ear_m = fg & ((fine_2d == 3) | (fine_2d == 4))
+        torso_m = fg & ((fine_2d == 5) | (fine_2d == 6))
         if include_limbs_in_torso:
-            torso_m |= fg & (fine_map >= 7) & (fine_map <= 10)
-        tail_m = fg & (fine_map == 11)
+            torso_m |= fg & (fine_2d >= 7) & (fine_2d <= 10)
+        tail_m = fg & (fine_2d == 11)
 
         if expand_snout_muzzle:
             snout_m = expand_snout_muzzle_mask(snout_m, head_m, torso_m)
@@ -213,7 +241,10 @@ def mask_to_clean_polygons(
     dilate_px: int = 0,
 ) -> List[Tuple[List[Tuple[float, float]], Tuple[float, float, float, float], float]]:
     """Extract clean exterior polygons ``[(points_xy, bbox_xywh, area), ...]`` from a binary mask."""
-    mask_u8 = (np.asarray(binary_mask, dtype=bool)).astype(np.uint8) * 255
+    if int(max_contours) <= 0:
+        return []
+    mask_2d = _ensure_2d_mask(binary_mask, name="binary_mask")
+    mask_u8 = mask_2d.astype(bool, copy=False).astype(np.uint8) * 255
     if dilate_px > 0 and np.any(mask_u8):
         k = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1)
@@ -231,12 +262,16 @@ def mask_to_clean_polygons(
         Tuple[List[Tuple[float, float]], Tuple[float, float, float, float], float]
     ] = []
     for cnt in contours:
-        area = float(cv2.contourArea(cnt))
-        if area < min_area_px:
+        raw_area = float(cv2.contourArea(cnt))
+        if raw_area < min_area_px:
             continue
         approx = cv2.approxPolyDP(cnt, float(approx_epsilon), True)
         pts_arr = approx if len(approx) >= 3 else cnt
-        if len(pts_arr) < 3:
+        poly_area = float(cv2.contourArea(pts_arr)) if len(pts_arr) >= 3 else 0.0
+        if poly_area < min_area_px and pts_arr is not cnt and len(cnt) >= 3:
+            pts_arr = cnt
+            poly_area = raw_area
+        if len(pts_arr) < 3 or poly_area < min_area_px:
             continue
         pts_xy = [(float(pt[0][0]), float(pt[0][1])) for pt in pts_arr]
         xs = [p[0] for p in pts_xy]
@@ -245,8 +280,8 @@ def mask_to_clean_polygons(
         y0, y1 = min(ys), max(ys)
         if (x1 - x0) < 1.0 or (y1 - y0) < 1.0:
             continue
-        out.append((pts_xy, (x0, y0, x1 - x0, y1 - y0), area))
-        if len(out) >= max_contours:
+        out.append((pts_xy, (x0, y0, x1 - x0, y1 - y0), poly_area))
+        if len(out) >= int(max_contours):
             break
     return out
 
@@ -273,7 +308,16 @@ def extract_hierarchical_body_part_polygons(
       - `torso` (neck + torso + limbs trunk)
       - `tail` (tail mask, optionally clipped to proximal segment if requested)
     """
-    parent_map = dict(track_id_to_parent_class or {1: "resident", 2: "intruder"})
+    parent_map = (
+        dict(track_id_to_parent_class)
+        if track_id_to_parent_class is not None
+        else {1: "resident", 2: "intruder"}
+    )
+    proximal_tail_px: Optional[float] = None
+    if include_proximal_tail_only_px is not None:
+        raw_px = float(include_proximal_tail_only_px)
+        if np.isfinite(raw_px) and raw_px > 0.0:
+            proximal_tail_px = raw_px
     records: List[BodyPartPolygonRecord] = []
 
     unique_tracks = [int(t) for t in np.unique(track_map) if int(t) > 0]
@@ -320,11 +364,11 @@ def extract_hierarchical_body_part_polygons(
             )
 
         # 3. Snout (anterior muzzle cap anchored on rhinarium) — large enough to segment reliably
-        torso_mask_tmp = fg & (fine_map >= 5) & (fine_map <= 10)
+        torso_mask = fg & (fine_map >= 5) & (fine_map <= 10)
         snout_mask = expand_snout_muzzle_mask(
             fg & (fine_map == 2),
             fg & (fine_map == 1),
-            torso_mask_tmp,
+            torso_mask,
         )
         for pts_xy, bbox, area in mask_to_clean_polygons(
             snout_mask,
@@ -366,7 +410,6 @@ def extract_hierarchical_body_part_polygons(
                 )
 
         # 5. Torso (neck + torso + limbs)
-        torso_mask = fg & (fine_map >= 5) & (fine_map <= 10)
         for pts_xy, bbox, area in mask_to_clean_polygons(
             torso_mask, min_area_px=30.0, approx_epsilon=1.1, max_contours=1
         ):
@@ -383,12 +426,8 @@ def extract_hierarchical_body_part_polygons(
 
         # 6. Tail (dilated 1px because mouse tails are thin 3-5px structures)
         tail_mask = fg & (fine_map == 11)
-        if (
-            include_proximal_tail_only_px is not None
-            and np.any(tail_mask)
-            and np.any(torso_mask)
-        ):
-            # Keep tail pixels within `include_proximal_tail_only_px` of torso so tail boxes stay compact.
+        if proximal_tail_px is not None and np.any(tail_mask) and np.any(torso_mask):
+            # Keep tail pixels within `proximal_tail_px` of torso so tail boxes stay compact.
             # Crop distanceTransform to the combined tail+torso bbox (+1px margin) for O(bbox) cost.
             union_ys, union_xs = np.nonzero(tail_mask | torso_mask)
             h_img, w_img = torso_mask.shape[:2]
@@ -398,9 +437,7 @@ def extract_hierarchical_body_part_polygons(
             x1 = min(w_img, int(union_xs.max()) + 2)
             inv_torso_crop = (~torso_mask[y0:y1, x0:x1]).astype(np.uint8)
             dist_crop = cv2.distanceTransform(inv_torso_crop, cv2.DIST_L2, 3)
-            cropped_tail = tail_mask[y0:y1, x0:x1] & (
-                dist_crop <= float(include_proximal_tail_only_px)
-            )
+            cropped_tail = tail_mask[y0:y1, x0:x1] & (dist_crop <= proximal_tail_px)
             tail_mask = np.zeros_like(tail_mask)
             tail_mask[y0:y1, x0:x1] = cropped_tail
 
@@ -428,19 +465,31 @@ def format_yolo_seg_lines(
     image_height: int,
 ) -> List[str]:
     """Serialize polygon records into normalized Ultralytics YOLO-Seg label lines."""
-    w = float(max(1, image_width))
-    h = float(max(1, image_height))
+    if int(image_width) <= 0 or int(image_height) <= 0:
+        raise ValueError(
+            f"image_width ({image_width}) and image_height ({image_height}) must be positive."
+        )
+    w = float(image_width)
+    h = float(image_height)
     lines: List[str] = []
     for rec in records:
-        if len(rec.points_xy) < 3:
+        cid = int(rec.class_id)
+        if cid < 0 or len(rec.points_xy) < 3:
             continue
-        coords: List[str] = [str(int(rec.class_id))]
+        coords: List[str] = [str(cid)]
+        valid = True
         for x, y in rec.points_xy:
-            nx = max(0.0, min(1.0, float(x) / w))
-            ny = max(0.0, min(1.0, float(y) / h))
+            xf = float(x)
+            yf = float(y)
+            if not (np.isfinite(xf) and np.isfinite(yf)):
+                valid = False
+                break
+            nx = max(0.0, min(1.0, xf / w))
+            ny = max(0.0, min(1.0, yf / h))
             coords.append(f"{nx:.6f}")
             coords.append(f"{ny:.6f}")
-        lines.append(" ".join(coords))
+        if valid:
+            lines.append(" ".join(coords))
     return lines
 
 
@@ -477,12 +526,24 @@ def write_coco_seg_split(
     images: Sequence[Mapping[str, Any]],
     annotations: Sequence[Mapping[str, Any]],
     class_names: Sequence[str] = HIERARCHICAL_SEG_CLASSES,
+    supercategories: Optional[Mapping[str, str]] = None,
 ) -> Path:
     """Write a standard COCO instance segmentation annotation file atomically."""
     from annolid.utils.atomic_io import atomic_write_json
 
     out_path = Path(out_json_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    super_override = dict(supercategories or {})
+
+    def _resolve_supercategory(name: str) -> str:
+        if name in super_override:
+            return str(super_override[name])
+        return (
+            "body_part"
+            if str(name).strip().lower() in _KNOWN_BODY_PART_NAMES
+            else "animal"
+        )
+
     payload = {
         "info": {
             "description": "Annolid hierarchical animal body-part segmentation dataset",
@@ -493,7 +554,7 @@ def write_coco_seg_split(
             {
                 "id": idx + 1,
                 "name": name,
-                "supercategory": "animal" if idx < 2 else "body_part",
+                "supercategory": _resolve_supercategory(str(name)),
             }
             for idx, name in enumerate(class_names)
         ],
@@ -504,12 +565,40 @@ def write_coco_seg_split(
     return out_path
 
 
+def _load_class_names_from_data_yaml(root: Path) -> Dict[int, str]:
+    default_map = {idx: name for idx, name in enumerate(HIERARCHICAL_SEG_CLASSES)}
+    yaml_path = root / "data.yaml"
+    if not yaml_path.is_file():
+        return default_map
+    try:
+        import yaml
+
+        loaded = yaml.safe_load(yaml_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return default_map
+    if not isinstance(loaded, Mapping):
+        return default_map
+    raw_names = loaded.get("names")
+    if isinstance(raw_names, Mapping):
+        parsed: Dict[int, str] = {}
+        for k, v in raw_names.items():
+            try:
+                parsed[int(k)] = str(v)
+            except (TypeError, ValueError):
+                continue
+        return parsed or default_map
+    if isinstance(raw_names, list):
+        return {idx: str(v) for idx, v in enumerate(raw_names)} or default_map
+    return default_map
+
+
 def summarize_body_part_dataset(dataset_root: str | Path) -> BodyPartDatasetStats:
     """Audit a YOLO-Seg + semantic-mask body-part dataset directory."""
     from annolid.datasets.labelme_collection import IMAGE_EXTENSIONS
 
     root = Path(dataset_root)
     stats = BodyPartDatasetStats()
+    class_name_map = _load_class_names_from_data_yaml(root)
     image_exts = set(IMAGE_EXTENSIONS)
     splits_to_check = ["train", "val"]
     if (root / "images" / "test").is_dir() or (root / "labels" / "test").is_dir():
@@ -533,23 +622,19 @@ def summarize_body_part_dataset(dataset_root: str | Path) -> BodyPartDatasetStat
         if not lbl_dir.is_dir():
             continue
         for lp in sorted(lbl_dir.glob("*.txt")):
-            raw = lp.read_text(encoding="utf-8").strip()
+            raw = lp.read_text(encoding="utf-8", errors="replace").strip()
             if not raw:
                 stats.empty_label_files += 1
                 continue
             for line in raw.splitlines():
                 toks = line.split()
-                if len(toks) < 7:
+                if len(toks) < 7 or (len(toks) - 1) % 2 != 0:
                     continue
                 try:
                     cid = int(toks[0])
                 except ValueError:
                     continue
-                cname = (
-                    HIERARCHICAL_SEG_CLASSES[cid]
-                    if 0 <= cid < len(HIERARCHICAL_SEG_CLASSES)
-                    else f"class_{cid}"
-                )
+                cname = class_name_map.get(cid, f"class_{cid}")
                 stats.polygons_by_class[cname] = (
                     stats.polygons_by_class.get(cname, 0) + 1
                 )
@@ -573,8 +658,8 @@ def keypoints_and_mask_to_semantic_parts(
     Because both ears collapse into class ``3`` (``ear``), the output is invariant
     to whether input keypoints follow CalMS21 or anatomical left/right conventions.
     """
-    fg = np.asarray(instance_mask, dtype=bool)
-    h, w = fg.shape[:2]
+    fg = _ensure_2d_mask(instance_mask, name="instance_mask").astype(bool, copy=False)
+    h, w = fg.shape
     sem = np.zeros((h, w), dtype=np.uint8)
     fg_n = int(np.count_nonzero(fg))
     if fg_n < 16:
@@ -584,7 +669,14 @@ def keypoints_and_mask_to_semantic_parts(
         val = keypoints_xy.get(name)
         if val is None or len(val) < 2:
             return None
-        x, y = float(val[0]), float(val[1])
+        try:
+            if len(val) >= 3:
+                vis = float(val[2])
+                if not np.isfinite(vis) or vis <= 0.0:
+                    return None
+            x, y = float(val[0]), float(val[1])
+        except (TypeError, ValueError):
+            return None
         if not (np.isfinite(x) and np.isfinite(y)):
             return None
         return np.array([x, y], dtype=np.float64)
@@ -616,8 +708,9 @@ def keypoints_and_mask_to_semantic_parts(
     head_len = float(np.linalg.norm(head_vec))
     if head_len < 3.0:
         head_vec = nose - tail_base
-        head_len = max(1e-6, float(np.linalg.norm(head_vec)))
-    u_head = head_vec / head_len
+        head_len = float(np.linalg.norm(head_vec))
+    has_head_axis = head_len >= 3.0
+    u_head = head_vec / head_len if has_head_axis else np.zeros(2, dtype=np.float64)
 
     torso_vec = neck - tail_base
     torso_len = float(np.linalg.norm(torso_vec))
@@ -657,11 +750,17 @@ def keypoints_and_mask_to_semantic_parts(
     head_proj = (pts - neck[None, :]) @ u_head
     head_center = 0.52 * nose + 0.48 * neck
     d_head = np.linalg.norm(pts - head_center[None, :], axis=-1)
-    head_max_r = max(head_len * 1.15, 0.38 * body_len)
-    head_sel = (head_proj > -0.04 * body_len) & (d_head <= head_max_r)
-    # Prevent curled rump/tail_base pixels from being swept into head
-    d_tb = np.linalg.norm(pts - tail_base[None, :], axis=-1)
-    head_sel &= d_head < (d_tb * 1.05 + 4.0)
+    if has_head_axis:
+        head_max_r = max(head_len * 1.15, 0.38 * body_len)
+        head_sel = (head_proj > -0.04 * body_len) & (d_head <= head_max_r)
+        # Prevent curled rump/tail_base pixels from being swept into head
+        d_tb = np.linalg.norm(pts - tail_base[None, :], axis=-1)
+        head_sel &= d_head < (d_tb * 1.05 + 4.0)
+    else:
+        # Extreme curling/rearing where nose, neck, and tail_base nearly coincide:
+        # restrict head to a compact cranial disc around nose/neck instead of taking over torso.
+        head_max_r = float(np.clip(0.26 * body_len, 8.0, 28.0))
+        head_sel = d_head <= head_max_r
     cls_fg[head_sel] = SEMANTIC_PART_NAME_TO_ID["head"]
 
     # 3. Snout (class 2): anterior muzzle cap centered on nose tip inside head

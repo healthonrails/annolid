@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import numbers
 import os
 from pathlib import Path
 import threading
@@ -8,6 +10,7 @@ from typing import TYPE_CHECKING, Optional
 
 from qtpy import QtCore
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.csv_table import (
     SimpleCsvTable,
     is_missing_value,
@@ -66,6 +69,7 @@ class _TrackingSidecarWorker(QtCore.QObject):
 
     finished = QtCore.Signal(object, str)
     failed = QtCore.Signal(str, str)
+    done = QtCore.Signal()
 
     def __init__(
         self,
@@ -90,21 +94,24 @@ class _TrackingSidecarWorker(QtCore.QObject):
 
     @QtCore.Slot()
     def run(self) -> None:
-        if self.is_cancelled():
-            return
         try:
-            payload = TrackingDataController._build_sidecar_payload(
-                behavior_candidates=self._behavior_candidates,
-                labels_file_path=self._labels_file_path,
-                annotation_store_path=self._annotation_store_path,
-                cancel_event=self._cancel_event,
-            )
-        except Exception as exc:
+            if self.is_cancelled():
+                return
+            try:
+                payload = TrackingDataController._build_sidecar_payload(
+                    behavior_candidates=self._behavior_candidates,
+                    labels_file_path=self._labels_file_path,
+                    annotation_store_path=self._annotation_store_path,
+                    cancel_event=self._cancel_event,
+                )
+            except Exception as exc:
+                if not self.is_cancelled():
+                    self.failed.emit(str(exc), self._request_token)
+                return
             if not self.is_cancelled():
-                self.failed.emit(str(exc), self._request_token)
-            return
-        if not self.is_cancelled():
-            self.finished.emit(payload, self._request_token)
+                self.finished.emit(payload, self._request_token)
+        finally:
+            self.done.emit()
 
 
 class _TrackingSidecarCallbacks(QtCore.QObject):
@@ -130,7 +137,7 @@ class _TrackingSidecarCallbacks(QtCore.QObject):
         )
 
 
-class TrackingDataController:
+class TrackingDataController(WindowControllerBase):
     """Handle loading of tracking/behavior CSV data for the active video."""
 
     _CANONICAL_BEHAVIOR_SUFFIXES = (
@@ -142,17 +149,18 @@ class TrackingDataController:
     )
 
     def __init__(self, window: "AnnolidWindow") -> None:
-        self._window = window
+        super().__init__(window)
         self._tracking_df: "pd.DataFrame | None" = None
         self._tracking_frame_slices: dict[int, tuple[int, int]] | None = None
         self._tracking_frame_indices: dict[int, tuple[int, ...]] | None = None
         self._tracking_csv_path: Path | None = None
+        self._tracking_load_attempted: bool = False
         self._sidecar_thread: Optional[QtCore.QThread] = None
         self._sidecar_worker: Optional[_TrackingSidecarWorker] = None
         self._sidecar_request_token: str = ""
         self._sidecar_video_name: str = ""
         self._sidecar_behavior_candidates: list[Path] = []
-        callback_parent = window if isinstance(window, QtCore.QObject) else None
+        callback_parent = self._parent_qobject()
         self._sidecar_callbacks = _TrackingSidecarCallbacks(
             self,
             parent=callback_parent,
@@ -174,6 +182,28 @@ class TrackingDataController:
         except RuntimeError:
             return False
 
+    @staticmethod
+    def _coerce_frame_key(
+        value: object, *, require_integral: bool = False
+    ) -> Optional[int]:
+        if (
+            is_missing_value(value)
+            or isinstance(value, bool)
+            or type(value).__name__ == "bool_"
+        ):
+            return None
+        if isinstance(value, numbers.Integral):
+            return int(value)
+        try:
+            fval = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(fval):
+            return None
+        if require_integral and not fval.is_integer():
+            return None
+        return int(fval)
+
     def tracking_rows_for_frame(self, frame_number: int) -> list[dict]:
         """Return tracking rows for a frame using the precomputed frame cache."""
         self._ensure_tracking_loaded_for_lookup()
@@ -181,14 +211,15 @@ class TrackingDataController:
         if df is None or df.empty:
             return []
 
-        try:
-            frame_key = int(frame_number)
-        except (TypeError, ValueError):
+        frame_key = self._coerce_frame_key(frame_number)
+        if frame_key is None:
             return []
 
-        frame_slices = self._tracking_frame_slices or {}
-        frame_slice = frame_slices.get(frame_key)
-        if frame_slice is not None:
+        frame_slices = self._tracking_frame_slices
+        if frame_slices:
+            frame_slice = frame_slices.get(frame_key)
+            if frame_slice is None:
+                return []
             start, end = frame_slice
             try:
                 return df.iloc[start:end].to_dict(orient="records")
@@ -200,6 +231,8 @@ class TrackingDataController:
                     frame_key,
                     exc_info=True,
                 )
+                if self._tracking_frame_indices is None:
+                    self._tracking_frame_indices = self._build_tracking_frame_index(df)
 
         frame_indices = self._tracking_frame_indices or {}
         indices = frame_indices.get(frame_key)
@@ -211,9 +244,19 @@ class TrackingDataController:
         except Exception:
             # Best-effort fallback to the original DataFrame if the cached index
             # became stale or the CSV was reloaded unexpectedly.
+            logger.debug(
+                "Tracking index cache lookup failed for frame %s; falling back to DataFrame filter",
+                frame_key,
+                exc_info=True,
+            )
             try:
                 frame_df = df[df.frame_number == frame_key]
             except Exception:
+                logger.debug(
+                    "Tracking DataFrame filter lookup failed for frame %s",
+                    frame_key,
+                    exc_info=True,
+                )
                 return []
 
         return frame_df.to_dict(orient="records")
@@ -223,6 +266,7 @@ class TrackingDataController:
         self._tracking_frame_slices = None
         self._tracking_frame_indices = None
         self._tracking_csv_path = None
+        self._tracking_load_attempted = False
 
     def _cancel_sidecar_worker(self) -> None:
         worker = self._sidecar_worker
@@ -250,8 +294,13 @@ class TrackingDataController:
     def _ensure_tracking_loaded_for_lookup(self) -> None:
         """Lazy-load tracking CSV only if frame lookup explicitly needs it."""
         csv_path = self._tracking_csv_path
-        if self._tracking_df is not None or csv_path is None:
+        if (
+            self._tracking_df is not None
+            or self._tracking_load_attempted
+            or csv_path is None
+        ):
             return
+        self._tracking_load_attempted = True
         try:
             df = pd.read_csv(csv_path)
         except Exception as exc:
@@ -270,8 +319,12 @@ class TrackingDataController:
             self._tracking_frame_indices = None
             return
         self._tracking_df = df
-        self._tracking_frame_slices = self._build_tracking_frame_slices(df)
-        self._tracking_frame_indices = self._build_tracking_frame_index(df)
+        frame_slices = self._build_tracking_frame_slices(df)
+        self._tracking_frame_slices = frame_slices
+        # Build the full row-index map only when contiguous slices are unavailable.
+        self._tracking_frame_indices = (
+            None if frame_slices else self._build_tracking_frame_index(df)
+        )
         self._window._df = df
 
     @staticmethod
@@ -320,7 +373,8 @@ class TrackingDataController:
         video_name: str,
         allow_directory_scan: bool = True,
     ) -> list[Path]:
-        candidates: list[Path] = []
+        canonical_candidates: list[Path] = []
+        extra_candidates: list[Path] = []
         seen_paths: set[Path] = set()
         for suffix in self._CANONICAL_BEHAVIOR_SUFFIXES:
             candidate = search_root / f"{video_name}{suffix}"
@@ -328,13 +382,14 @@ class TrackingDataController:
                 continue
             if not self._is_likely_behavior_csv(candidate, video_name):
                 continue
-            candidates.append(candidate)
+            canonical_candidates.append(candidate)
             seen_paths.add(candidate)
 
         if not allow_directory_scan:
-            return sorted(candidates)
+            return canonical_candidates
 
         video_name_lower = video_name.lower()
+        prefix_len = len(video_name_lower)
         try:
             with os.scandir(search_root) as it:
                 for entry in it:
@@ -342,6 +397,11 @@ class TrackingDataController:
                     if not (
                         name_lower.startswith(video_name_lower)
                         and name_lower.endswith(".csv")
+                    ):
+                        continue
+                    rest = name_lower[prefix_len:]
+                    if not (
+                        rest == ".csv" or rest.startswith(("_", "-", ".", " ", "dlc"))
                     ):
                         continue
                     try:
@@ -358,14 +418,14 @@ class TrackingDataController:
                         continue
                     if not self._is_likely_behavior_csv(candidate, video_name):
                         continue
-                    candidates.append(candidate)
+                    extra_candidates.append(candidate)
                     seen_paths.add(candidate)
         except OSError as exc:
             logger.debug(
                 "Skipping unreadable directory while scanning behavior CSVs: %s",
                 exc,
             )
-        return sorted(candidates)
+        return canonical_candidates + sorted(extra_candidates)
 
     def _build_tracking_context(
         self, cur_video_folder: Path, video_filename: str
@@ -399,14 +459,20 @@ class TrackingDataController:
         results_discovery_started = time.perf_counter()
         if not timestamps_file.is_file():
             results_dir = getattr(self._window, "video_results_folder", None)
+            results_path: Optional[Path] = None
+            if results_dir:
+                try:
+                    results_path = Path(results_dir)
+                except (TypeError, ValueError):
+                    results_path = None
             if (
-                isinstance(results_dir, Path)
-                and results_dir.exists()
-                and results_dir != cur_video_folder
+                results_path is not None
+                and results_path.is_dir()
+                and results_path != cur_video_folder
             ):
                 behavior_candidates.extend(
                     self._discover_behavior_files(
-                        search_root=results_dir,
+                        search_root=results_path,
                         video_name=video_name,
                         allow_directory_scan=False,
                     )
@@ -445,25 +511,38 @@ class TrackingDataController:
         rows: list[tuple[Optional[float], float, Optional[str], str, str]] = []
         for payload in df_behaviors.to_dict(orient="records"):
             raw_timestamp = payload.get("Recording time")
-            event_label = str(payload.get("Event"))
-            behavior = str(payload.get("Behavior"))
+            raw_event = payload.get("Event")
+            raw_behavior = payload.get("Behavior")
             raw_subject = payload.get("Subject")
             raw_trial_time = payload.get("Trial time")
+
+            if (
+                is_missing_value(raw_timestamp)
+                or is_missing_value(raw_event)
+                or is_missing_value(raw_behavior)
+            ):
+                continue
+
+            event_label = str(raw_event).strip()
+            behavior = str(raw_behavior).strip()
+            if not event_label or not behavior:
+                continue
 
             try:
                 timestamp_value = float(raw_timestamp)
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(timestamp_value):
+                continue
 
-            trial_time_value: Optional[float]
-            try:
-                trial_time_value = (
-                    float(raw_trial_time)
-                    if raw_trial_time is not None and pd.notna(raw_trial_time)
-                    else None
-                )
-            except (TypeError, ValueError):
-                trial_time_value = None
+            trial_time_value: Optional[float] = None
+            if raw_trial_time is not None and pd.notna(raw_trial_time):
+                try:
+                    parsed_trial = float(raw_trial_time)
+                    if math.isfinite(parsed_trial):
+                        trial_time_value = parsed_trial
+                except (TypeError, ValueError):
+                    trial_time_value = None
 
             subject_value = None
             if raw_subject is not None and pd.notna(raw_subject):
@@ -527,12 +606,15 @@ class TrackingDataController:
                     df_behaviors
                 )
                 payload["behavior_source"] = str(candidate)
+                payload["fallback_behavior_path"] = None
                 payload["loaded_behavior"] = True
                 break
 
-            # Preserve compatibility for non-standard behavior CSVs (e.g. DLC).
-            payload["fallback_behavior_path"] = str(candidate)
-            break
+            # Remember the first non-standard CSV (e.g. DLC / BORIS) as fallback,
+            # but keep checking remaining candidates so a canonical behavior CSV
+            # later in the list still wins.
+            if payload["fallback_behavior_path"] is None:
+                payload["fallback_behavior_path"] = str(candidate)
 
         if cancel_event is not None and cancel_event.is_set():
             return payload
@@ -595,6 +677,10 @@ class TrackingDataController:
                 return {}
             frame_values = frame_series.to_numpy()
         except Exception:
+            logger.debug(
+                "Falling back from monotonic slice index for tracking table",
+                exc_info=True,
+            )
             return {}
 
         if len(frame_values) == 0:
@@ -607,15 +693,20 @@ class TrackingDataController:
                 for idx in (frame_values[1:] != frame_values[:-1]).nonzero()[0]
             )
         except Exception:
+            logger.debug(
+                "Failed computing frame change points for tracking slice index",
+                exc_info=True,
+            )
             return {}
         change_points.append(len(frame_values))
 
         frame_slices: dict[int, tuple[int, int]] = {}
         for start, end in zip(change_points[:-1], change_points[1:]):
-            try:
-                frame_key = int(frame_values[start])
-            except (TypeError, ValueError, IndexError):
-                continue
+            frame_key = self._coerce_frame_key(
+                frame_values[start], require_integral=True
+            )
+            if frame_key is None or frame_key in frame_slices:
+                return {}
             frame_slices[frame_key] = (int(start), int(end))
         return frame_slices
 
@@ -628,18 +719,25 @@ class TrackingDataController:
         try:
             grouped = df.groupby("frame_number", sort=False).indices
         except Exception:
+            logger.debug(
+                "Failed building grouped tracking frame index",
+                exc_info=True,
+            )
             return {}
 
         frame_indices: dict[int, tuple[int, ...]] = {}
         for frame_number, indices in grouped.items():
-            try:
-                frame_key = int(frame_number)
-            except (TypeError, ValueError):
+            frame_key = self._coerce_frame_key(frame_number)
+            if frame_key is None:
                 continue
             try:
-                frame_indices[frame_key] = tuple(int(idx) for idx in indices)
+                idx_tuple = tuple(int(idx) for idx in indices)
             except Exception:
                 continue
+            existing = frame_indices.get(frame_key)
+            frame_indices[frame_key] = (
+                existing + idx_tuple if existing is not None else idx_tuple
+            )
         return frame_indices
 
     def _active_annotation_store_path(self) -> Optional[Path]:
@@ -721,8 +819,7 @@ class TrackingDataController:
             self._sidecar_callbacks.on_failed,
             QtCore.Qt.QueuedConnection,
         )
-        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
-        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.done.connect(thread.quit, QtCore.Qt.DirectConnection)
         self._sidecar_worker = worker
         self._sidecar_thread = thread
         thread.start()
@@ -738,6 +835,10 @@ class TrackingDataController:
         request_token: str,
     ) -> None:
         if str(request_token) != str(self._sidecar_request_token):
+            return
+        if not self._is_window_alive():
+            self._cleanup_sidecar_worker_handles()
+            self._sidecar_request_token = ""
             return
         self._cleanup_sidecar_worker_handles()
         self._sidecar_request_token = ""
@@ -759,6 +860,10 @@ class TrackingDataController:
     ) -> None:
         if str(request_token) != str(self._sidecar_request_token):
             return
+        if not self._is_window_alive():
+            self._cleanup_sidecar_worker_handles()
+            self._sidecar_request_token = ""
+            return
         logger.error("Background tracking sidecar load failed: %s", error_text)
         self._cleanup_sidecar_worker_handles()
         self._sidecar_request_token = ""
@@ -777,7 +882,38 @@ class TrackingDataController:
         rows: list[tuple[Optional[float], float, Optional[str], str, str]],
     ) -> None:
         w = self._window
-        fps = w.fps if w.fps and w.fps > 0 else 29.97
+        raw_fps = getattr(w, "fps", None)
+        fps = (
+            float(raw_fps)
+            if isinstance(raw_fps, (int, float))
+            and math.isfinite(float(raw_fps))
+            and float(raw_fps) > 0.0
+            else 29.97
+        )
+        valid_rows: list[tuple[Optional[float], float, Optional[str], str, str]] = []
+        for row in rows:
+            if not isinstance(row, tuple) or len(row) < 5:
+                continue
+            trial_t, ts, subj, beh, ev = row[:5]
+            try:
+                ts_val = float(ts)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(ts_val):
+                continue
+            trial_val: Optional[float] = None
+            if trial_t is not None and not is_missing_value(trial_t):
+                try:
+                    parsed_t = float(trial_t)
+                    if math.isfinite(parsed_t):
+                        trial_val = parsed_t
+                except (TypeError, ValueError):
+                    trial_val = None
+            beh_str = str(beh).strip() if not is_missing_value(beh) else ""
+            ev_str = str(ev).strip() if not is_missing_value(ev) else ""
+            if not beh_str or not ev_str:
+                continue
+            valid_rows.append((trial_val, ts_val, subj, beh_str, ev_str))
 
         def time_to_frame(time_value: float) -> int:
             return int(round(float(time_value) * float(fps)))
@@ -785,20 +921,19 @@ class TrackingDataController:
         # Read-only sidecar open should not rewrite/bloat *_annotations.ndjson on disk.
         try:
             w.behavior_controller.load_events_from_rows(
-                rows,
+                valid_rows,
                 time_to_frame=time_to_frame,
                 persist=False,
             )
         except TypeError:
             w.behavior_controller.load_events_from_rows(
-                rows,
+                valid_rows,
                 time_to_frame=time_to_frame,
             )
         w.behavior_controller.attach_slider(w.seekbar)
-        fps_for_log = w.fps if w.fps and w.fps > 0 else 29.97
         w.behavior_log_widget.set_events(
             list(w.behavior_controller.iter_events()),
-            fps=fps_for_log,
+            fps=fps,
         )
         current_flags = dict(w.pinned_flags or {})
         for behavior in w.behavior_controller.behavior_names:
@@ -863,13 +998,23 @@ class TrackingDataController:
             self._apply_behavior_rows(behavior_rows)
             loaded_behavior = True
         elif fallback_behavior_path:
+            before_events = int(getattr(w.behavior_controller, "events_count", 0) or 0)
+            before_dlc = getattr(w, "_df_deeplabcut", None)
             try:
                 logger.info("Loading behavior data from: %s", fallback_behavior_path)
                 try:
-                    w._load_behavior(str(fallback_behavior_path), persist=False)
+                    ret = w._load_behavior(str(fallback_behavior_path), persist=False)
                 except TypeError:
-                    w._load_behavior(str(fallback_behavior_path))
-                loaded_behavior = True
+                    ret = w._load_behavior(str(fallback_behavior_path))
+                after_events = int(
+                    getattr(w.behavior_controller, "events_count", 0) or 0
+                )
+                after_dlc = getattr(w, "_df_deeplabcut", None)
+                loaded_behavior = bool(
+                    ret is True
+                    or after_events > before_events
+                    or (after_dlc is not None and after_dlc is not before_dlc)
+                )
             except Exception as exc:
                 logger.error(
                     "Failed to load behavior data from %s: %s",
@@ -898,7 +1043,7 @@ class TrackingDataController:
         labels_df = payload.get("labels_df")
         if labels_df is not None and is_tabular_table(labels_df):
             w._labels_df = labels_df
-            if self._tracking_df is None:
+            if self._tracking_df is None and self._tracking_csv_path is None:
                 w._df = labels_df
 
         apply_pending_store = getattr(

@@ -38,8 +38,11 @@ class LabelStats:
             if not isinstance(raw_shapes, list):
                 continue
             for shape in raw_shapes:
-                if isinstance(shape, dict) and shape.get("label") is not None:
-                    self.instance_counter[shape["label"]] += 1
+                if not isinstance(shape, dict):
+                    continue
+                label = shape.get("label")
+                if isinstance(label, (str, int, float)) and str(label).strip():
+                    self.instance_counter[label] += 1
         return self.instance_counter
 
     def to_table(self) -> Any:
@@ -56,8 +59,12 @@ class Augmentation(LabelStats):
     def __init__(self, anno_dir: str | Path, *, seed: int = 4) -> None:
         super().__init__(anno_dir)
         self._seed = int(seed)
-        self.df = self.to_table()
-        self.df.reset_index(drop=True, inplace=True)
+        self._counts = dict(self.count())
+        try:
+            self.df = self.to_table()
+            self.df.reset_index(drop=True, inplace=True)
+        except ImportError:
+            self.df = None
         self.augment_list: list[Path] = []
 
     @staticmethod
@@ -125,24 +132,37 @@ class Augmentation(LabelStats):
         return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
 
     def augment(self) -> set[Path]:
-        if self.df.empty:
-            return set()
+        if self.df is not None:
+            if self.df.empty:
+                return set()
+            counts_map = {
+                name: int(cnt)
+                for name, cnt in zip(
+                    self.df["instance_name"].tolist(), self.df["counts"].tolist()
+                )
+            }
+        else:
+            counts_map = {name: int(cnt) for name, cnt in self._counts.items()}
+            if not counts_map:
+                return set()
 
         from PIL import Image, ImageOps
 
-        instance_counts_median = float(self.df["counts"].median())
-        few_instances = self.df[self.df["counts"] < instance_counts_median]
-        aug_list = set(few_instances["instance_name"])
+        instance_counts_median = float(
+            np.median(np.asarray(list(counts_map.values()), dtype=np.float64))
+        )
+        aug_list = {
+            name for name, cnt in counts_map.items() if cnt < instance_counts_median
+        }
         if not aug_list:
             return set()
 
         remaining_needed: dict[Any, int] = {
-            name: max(0, int(instance_counts_median - int(cnt)))
-            for name, cnt in zip(
-                self.df["instance_name"].tolist(), self.df["counts"].tolist()
-            )
+            name: max(0, int(instance_counts_median - cnt))
+            for name, cnt in counts_map.items()
             if name in aug_list
         }
+        self.augment_list = []
 
         anno_root = Path(self.anno_dir).expanduser().resolve()
         records = list(
@@ -195,6 +215,7 @@ class Augmentation(LabelStats):
         aug_dir.mkdir(exist_ok=True)
         frames_left = dict(rare_frames_by_label)
 
+        used_stems: set[str] = set()
         for lf, label_file, img_path, frame_rare_labels in eligible_records:
             copies_for_frame = 0
             for lbl in frame_rare_labels:
@@ -212,9 +233,19 @@ class Augmentation(LabelStats):
             with Image.open(img_path) as raw_img:
                 base_image = np.asarray(ImageOps.exif_transpose(raw_img).convert("RGB"))
 
+            base_stem = img_path.stem
+            if base_stem in used_stems:
+                suffix_tag = img_path.suffix.lstrip(".").lower() or "img"
+                base_stem = f"{base_stem}_{suffix_tag}"
+                dedup_idx = 1
+                while base_stem in used_stems:
+                    base_stem = f"{img_path.stem}_{suffix_tag}_{dedup_idx}"
+                    dedup_idx += 1
+            used_stems.add(base_stem)
+
             for j in range(copies_for_frame):
                 aug_img = self._apply_photometric_augmentation(base_image, rng)
-                aug_img_path = aug_dir / f"{img_path.stem}_{j}_aug.jpg"
+                aug_img_path = aug_dir / f"{base_stem}_{j}_aug.jpg"
                 aug_json_path = aug_img_path.with_suffix(".json")
                 atomic_save_pil_image(Image.fromarray(aug_img), aug_img_path)
 

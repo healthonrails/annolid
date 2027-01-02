@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from annolid.core.media.audio import AudioBuffer
@@ -69,8 +70,15 @@ class AudioLoader:
     def play_selected_part(
         self, x_start: float, x_end: float, *, blocking: bool = True
     ) -> bool:
-        start_sec = max(0.0, float(x_start))
-        end_sec = float(x_end)
+        try:
+            raw_start = float(x_start)
+            raw_end = float(x_end)
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(raw_start) and math.isfinite(raw_end)):
+            return False
+        start_sec = max(0.0, raw_start)
+        end_sec = raw_end
         if end_sec <= start_sec:
             return False
         selected_audio = self.slice_seconds(start_sec, end_sec)

@@ -1,15 +1,17 @@
 from collections import OrderedDict
-import os
 import heapq
-import cv2
-import numpy as np
+import math
+import os
+from pathlib import Path
 import random
 import subprocess
+import tempfile
 import threading
-from typing import Generator, List, Optional, Sequence
-from pathlib import Path
+from typing import Any, Generator, List, Optional, Sequence
+
+import cv2
+import numpy as np
 from PIL import Image
-from annolid.utils.logger import logger
 
 from annolid.core.media.video import (
     CV2Video,
@@ -17,6 +19,71 @@ from annolid.core.media.video import (
     get_video_fps as _get_video_fps,
     read_capture_frame_bgr,
 )
+from annolid.utils.logger import logger
+from annolid.utils.video_probe import probe_capture_metadata
+
+_ALLOWED_EXTRACT_IMAGE_FORMATS = frozenset(
+    {"png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp"}
+)
+_SUPPORTED_VIDEO_EXTENSIONS = frozenset(
+    {
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".flv",
+        ".wmv",
+        ".mpg",
+        ".mpeg",
+        ".m4v",
+        ".webm",
+    }
+)
+_LEGACY_EXTRACT_ALGOS = frozenset(
+    {"flow", "random", "keyframes", "uniform", "kmeans", "hybrid", "farthest"}
+)
+
+
+def _atomic_imwrite_bgr(out_path: Path, frame: np.ndarray) -> bool:
+    """Atomically write an OpenCV BGR image via a sibling temp file."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_path.suffix or ".png"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.stem}.",
+        suffix=f".tmp{suffix}",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        ok = bool(cv2.imwrite(str(tmp_path), frame))
+        if not ok:
+            return False
+        os.replace(tmp_path, out_path)
+        return True
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _normalize_image_format(image_format: str) -> str:
+    ext = str(image_format or "png").strip().lstrip(".").lower()
+    if ext not in _ALLOWED_EXTRACT_IMAGE_FORMATS:
+        raise ValueError(
+            f"Unsupported image_format {image_format!r}. "
+            f"Expected one of: {', '.join(sorted(_ALLOWED_EXTRACT_IMAGE_FORMATS))}."
+        )
+    return ext
+
+
+def _safe_child_path(base_dir: Path, filename: str) -> Path:
+    if not filename or "/" in filename or "\\" in filename or filename in {".", ".."}:
+        raise ValueError(f"Unsafe output filename: {filename!r}")
+    root = base_dir.expanduser().resolve()
+    candidate = (root / filename).resolve()
+    if candidate == root or root not in candidate.parents:
+        raise ValueError(f"Output path escapes target directory: {filename!r}")
+    return candidate
+
 
 get_keyframe_timestamps = _get_keyframe_timestamps
 get_video_fps = _get_video_fps
@@ -34,26 +101,16 @@ def get_video_files(video_folder):
 
     Supported video formats: .mp4, .avi, .mov, .mkv, .flv, .wmv, .mpg, .mpeg, .m4v, .webm
     """
-    video_extensions = {
-        ".mp4",
-        ".avi",
-        ".mov",
-        ".mkv",
-        ".flv",
-        ".wmv",
-        ".mpg",
-        ".mpeg",
-        ".m4v",
-        ".webm",
-    }
     folder = Path(video_folder)
     if not folder.is_dir():
         return []
-    video_files = [
-        str(entry.path)
-        for entry in os.scandir(folder)
-        if entry.is_file() and Path(entry.name).suffix.lower() in video_extensions
-    ]
+    with os.scandir(folder) as entries:
+        video_files = [
+            str(entry.path)
+            for entry in entries
+            if entry.is_file()
+            and Path(entry.name).suffix.lower() in _SUPPORTED_VIDEO_EXTENSIONS
+        ]
     return sorted(video_files)
 
 
@@ -102,8 +159,8 @@ def test_cmd(cmd, *, timeout: float = 15.0):
 
 def get_ffmpeg_path():
     """Test and find the correct ffmpeg binary file."""
-    ffmpeg_binary = os.getenv("FFMPEG_BINARY", "auto-detect")
-    if ffmpeg_binary in {"ffmpeg-imageio", "auto-detect"}:
+    ffmpeg_binary = os.getenv("FFMPEG_BINARY", "auto-detect").strip()
+    if not ffmpeg_binary or ffmpeg_binary in {"ffmpeg-imageio", "auto-detect", "unset"}:
         try:
             from annolid.core.media.audio import _resolve_ffmpeg_binary
 
@@ -147,6 +204,10 @@ def ffmpeg_extract_subclip(
     """
     t1_val = float(t1)
     t2_val = float(t2)
+    if not (math.isfinite(t1_val) and math.isfinite(t2_val)):
+        raise ValueError(f"t1 ({t1}) and t2 ({t2}) must be finite numbers.")
+    if t1_val < 0.0:
+        raise ValueError(f"t1 ({t1_val}) must be non-negative.")
     if t2_val <= t1_val:
         raise ValueError(f"t2 ({t2_val}) must be greater than t1 ({t1_val}).")
 
@@ -163,16 +224,29 @@ def ffmpeg_extract_subclip(
     if dst_str.startswith("-"):
         dst_str = str(Path(dst_str).resolve())
 
+    try:
+        src_resolved = Path(src_str).expanduser().resolve()
+        dst_resolved = Path(dst_str).expanduser().resolve()
+        if src_resolved == dst_resolved:
+            raise ValueError("Output subclip path must differ from source video path.")
+    except OSError:
+        pass
+
     ffmpeg_binary = get_ffmpeg_path()
+    if not ffmpeg_binary or ffmpeg_binary == "unset":
+        raise FileNotFoundError(
+            "ffmpeg executable was not found. Install ffmpeg or set FFMPEG_BINARY."
+        )
+
     cmd = [
         ffmpeg_binary,
         "-y",
         "-ss",
-        f"{t1_val:0.2f}",
+        f"{t1_val:0.6f}",
         "-i",
         src_str,
         "-t",
-        f"{(t2_val - t1_val):0.2f}",
+        f"{(t2_val - t1_val):0.6f}",
         "-vcodec",
         "copy",
         "-acodec",
@@ -206,6 +280,13 @@ def ffmpeg_extract_subclip(
             raise TimeoutError(
                 f"ffmpeg timed out after {timeout} seconds while processing {filename}"
             ) from exc
+        except BaseException:
+            proc.kill()
+            try:
+                proc.communicate(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise
 
         if proc.returncode:
             raise OSError(err.decode("utf-8", errors="replace"))
@@ -234,49 +315,53 @@ def key_frames(
     start_seconds=None,
     end_seconds=None,
 ):
+    if not video_file:
+        raise ValueError("video_file must be provided.")
     if sub_clip and start_seconds is not None and end_seconds is not None:
         video_file = extract_subclip(video_file, start_seconds, end_seconds)
 
-    cap = cv2.VideoCapture(video_file)
+    video_path = Path(video_file).expanduser()
+    cap = cv2.VideoCapture(str(video_path))
     try:
         if not cap.isOpened():
             raise RuntimeError(f"Unable to open video file: {video_file}")
-        keyframe_times = get_keyframe_timestamps(video_file)
+        meta = probe_capture_metadata(cap, video_path, cv2_module=cv2)
+        fps = float(meta.fps)
+        total_frames = int(meta.frame_count)
+        keyframe_times = get_keyframe_timestamps(str(video_path))
 
         extraction_points: List[tuple[str, float]] = []
         if keyframe_times:
             # Use timestamps directly to minimize rounding errors.
             seen_times = set()
             for ts in keyframe_times:
-                rounded = round(ts, 6)
+                if not math.isfinite(float(ts)) or float(ts) < 0.0:
+                    continue
+                rounded = round(float(ts), 6)
                 if rounded in seen_times:
                     continue
                 seen_times.add(rounded)
-                extraction_points.append(("time", ts))
+                extraction_points.append(("time", float(ts)))
         else:
             # Fallback: sample frames roughly every second based on FPS.
-            fps = cap.get(cv2.CAP_PROP_FPS) or 0
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
             if total_frames <= 0:
                 extraction_points = [("index", 0)]
             else:
-                step = max(int(round(fps)) or 1, 1)
+                step = max(int(round(fps)) if fps > 0.0 else 1, 1)
                 indices = list(range(0, total_frames, step))
                 if indices[-1] != total_frames - 1:
                     indices.append(total_frames - 1)
                 extraction_points = [("index", idx) for idx in indices]
 
-        video_name = Path(video_file).stem
-        video_name = video_name.replace(" ", "_")
+        video_name = video_path.stem.replace(" ", "_")
         if out_dir is None:
-            out_dir = Path(video_file).parent / video_name
-            out_dir = out_dir.with_suffix("")
+            out_dir = video_path.parent / video_name
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
         saved_indices = set()
 
-        for mode, value in extraction_points:
+        for seq_idx, (mode, value) in enumerate(extraction_points):
             if mode == "time":
                 cap.set(cv2.CAP_PROP_POS_MSEC, value * 1000.0)
             else:
@@ -286,22 +371,28 @@ def key_frames(
             if not ret or frame is None:
                 continue
 
-            frame_idx = int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
+            raw_pos = cap.get(cv2.CAP_PROP_POS_FRAMES)
+            try:
+                pos_f = float(raw_pos)
+                frame_idx = int(pos_f) - 1 if math.isfinite(pos_f) else -1
+            except (TypeError, ValueError, OverflowError):
+                frame_idx = -1
             if frame_idx < 0:
-                frame_idx = int(
-                    value
-                    if mode == "index"
-                    else round(value * (cap.get(cv2.CAP_PROP_FPS) or 0))
-                )
+                if mode == "index":
+                    frame_idx = int(value)
+                elif fps > 0.0:
+                    frame_idx = int(round(value * fps))
+                else:
+                    frame_idx = seq_idx
 
             if frame_idx in saved_indices:
                 continue
             saved_indices.add(frame_idx)
 
-            out_frame_file = (
-                out_dir / f"{(video_name).replace(' ', '_')}_{frame_idx:08}.png"
-            )
-            cv2.imwrite(str(out_frame_file), frame)
+            out_frame_file = out_dir / f"{video_name}_{frame_idx:08}.png"
+            if not _atomic_imwrite_bgr(out_frame_file, frame):
+                logger.warning("Failed to save keyframe preview to %s", out_frame_file)
+                continue
             logger.info("Saved keyframe preview to %s", out_frame_file)
     finally:
         cap.release()
@@ -334,11 +425,12 @@ def download_youtube_video(
         ValueError: If the URL is empty.
         RuntimeError: If `yt-dlp` is missing or the download fails.
     """
-    if not url or not url.strip():
-        raise ValueError("YouTube URL must not be empty.")
+    clean_url = str(url or "").strip()
+    if not clean_url or any(ch in clean_url for ch in ("\r", "\n", "\x00")):
+        raise ValueError("YouTube URL must be a valid non-empty single-line URL.")
     from urllib.parse import urlparse
 
-    parsed_url = urlparse(url.strip())
+    parsed_url = urlparse(clean_url)
     if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
         raise ValueError(f"YouTube URL must use http or https scheme: {url!r}")
 
@@ -356,6 +448,15 @@ def download_youtube_video(
     )
     destination_root.mkdir(parents=True, exist_ok=True)
 
+    def _within_dest(candidate: Path) -> Optional[Path]:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            return None
+        if resolved == destination_root or destination_root not in resolved.parents:
+            return None
+        return resolved
+
     ydl_opts = {
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "merge_output_format": "mp4",
@@ -365,18 +466,32 @@ def download_youtube_video(
         "quiet": True,
         "no_warnings": True,
         "overwrites": overwrite,
+        "socket_timeout": 30,
     }
 
     with YoutubeDL(ydl_opts) as ydl:
         # Extract metadata first to allow cache reuse without re-downloading.
-        info = ydl.extract_info(url, download=False)
+        info = ydl.extract_info(clean_url, download=False)
+        if not isinstance(info, dict):
+            raise RuntimeError("Failed to fetch YouTube video metadata.")
         expected_output = Path(ydl.prepare_filename(info)).with_suffix(".mp4")
-        if expected_output.exists() and not overwrite:
-            return expected_output
+        resolved_expected = _within_dest(expected_output)
+        if (
+            resolved_expected is not None
+            and resolved_expected.is_file()
+            and not overwrite
+        ):
+            return resolved_expected
 
-        download_info = ydl.extract_info(url, download=True)
+        process_fn = getattr(ydl, "process_ie_result", None)
+        if callable(process_fn):
+            download_info = process_fn(info, download=True)
+        else:
+            download_info = ydl.extract_info(clean_url, download=True)
+        if not isinstance(download_info, dict):
+            download_info = info
 
-    candidate_paths = []
+    candidate_paths: List[Path] = []
 
     requested_downloads = download_info.get("requested_downloads")
     if requested_downloads:
@@ -396,21 +511,18 @@ def download_youtube_video(
 
     candidate_paths.append(expected_output)
 
-    valid_suffixes = {".mp4", ".mov", ".mkv", ".avi"}
+    valid_suffixes = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
     for candidate in candidate_paths:
         if not candidate:
             continue
-        if candidate.exists():
-            resolved_cand = candidate.resolve()
-            if (
-                resolved_cand != destination_root
-                and destination_root not in resolved_cand.parents
-            ):
-                continue
+        resolved_cand = _within_dest(candidate)
+        if resolved_cand is None:
+            continue
+        if resolved_cand.is_file():
             if resolved_cand.suffix.lower() in valid_suffixes:
                 return resolved_cand
-            mp4_candidate = resolved_cand.with_suffix(".mp4")
-            if mp4_candidate.exists():
+            mp4_candidate = _within_dest(resolved_cand.with_suffix(".mp4"))
+            if mp4_candidate is not None and mp4_candidate.is_file():
                 return mp4_candidate
 
     raise RuntimeError("Failed to download YouTube video.")
@@ -422,49 +534,92 @@ def video_loader(video_file=None):
     """
     if video_file is None:
         return None
-    if not Path(video_file).exists():
+    resolved = Path(video_file).expanduser()
+    if not resolved.exists():
         raise FileNotFoundError(f"Video file not found: {video_file}")
-    return CV2Video(video_file)
+    return CV2Video(resolved)
 
 
 class TiffStackVideo:
     """
-    Treat a multi-page TIFF (including simple 3D stacks) as a read-only video.
+    Treat a multi-page TIFF (including 3D microscopy stacks) as a read-only video.
 
     This loader provides the same interface used by the GUI (`CV2Video`) so
     3D TIFF stacks can be navigated frame-by-frame like a video. It favors
-    on-demand reading via PIL to avoid loading the whole volume into memory.
+    on-demand reading via PIL and falls back lazily to ``tifffile`` when Pillow
+    cannot decode high-bit-depth or multi-page float32/ImageJ stacks.
 
     Notes:
     - Frames are returned as RGB uint8 arrays for consistent display.
-    - If the source is grayscale or higher bit-depth (e.g., uint16), it is
-      converted to 8-bit for viewing purposes.
+    - If the source is grayscale or higher bit-depth (e.g., uint16, float32),
+      it is contrast-normalized to 8-bit using finite pixel values only.
     - FPS is set to 1.0 by default.
     """
 
     def __init__(self, tiff_path: str | Path, *, fps: float = 1.0):
-        self.tiff_path = Path(tiff_path).resolve()
+        self.tiff_path = Path(tiff_path).expanduser().resolve()
         if not self.tiff_path.exists():
             raise FileNotFoundError(f"TIFF file not found: {self.tiff_path}")
 
         self._lock = threading.RLock()
         self._released = False
+        self._pil: Any = None
+        self._tiff_file: Any = None
+        self._tiff_series_array: Optional[np.ndarray] = None
 
-        # Keep a PIL handle for on-demand access
-        self._pil = Image.open(str(self.tiff_path))
+        # Prefer PIL on-demand paging; fall back lazily to tifffile for
+        # float32 / ImageJ / high-bit-depth stacks Pillow cannot identify.
         try:
-            self.frame_count = getattr(self._pil, "n_frames", 1)
-        except Exception:
-            # Some images do not expose n_frames; treat as single-frame
-            self.frame_count = 1
+            self._pil = Image.open(str(self.tiff_path))
+        except (OSError, ValueError) as pil_exc:
+            self._pil = None
+            try:
+                import tifffile
+            except ImportError:
+                raise pil_exc from None
+            self._tiff_file = tifffile.TiffFile(str(self.tiff_path))
 
-        # Cache first frame to establish dimensions
-        self.first_frame = self._load_frame_rgb(0)
-        self.height, self.width = self.first_frame.shape[:2]
+        try:
+            if self._pil is not None:
+                try:
+                    self.frame_count = max(1, int(getattr(self._pil, "n_frames", 1)))
+                except Exception:
+                    # Some images do not expose n_frames; treat as single-frame
+                    self.frame_count = 1
+            else:
+                pages = self._tiff_file.pages
+                if len(pages) > 1:
+                    self.frame_count = len(pages)
+                elif len(pages) == 1:
+                    p_shape = tuple(getattr(pages[0], "shape", ()) or ())
+                    is_single_image_rgb = len(p_shape) == 3 and p_shape[2] in (1, 3, 4)
+                    if len(p_shape) >= 3 and not is_single_image_rgb:
+                        arr = np.asarray(pages[0].asarray())
+                        if arr.ndim == 4 and arr.shape[-1] in (1, 3, 4):
+                            self._tiff_series_array = arr
+                        elif arr.ndim > 3:
+                            self._tiff_series_array = arr.reshape(
+                                (-1, arr.shape[-2], arr.shape[-1])
+                            )
+                        else:
+                            self._tiff_series_array = arr
+                        self.frame_count = max(1, int(self._tiff_series_array.shape[0]))
+                    else:
+                        self.frame_count = 1
+                else:
+                    raise RuntimeError(f"TIFF file contains no pages: {self.tiff_path}")
+
+            # Cache first frame to establish dimensions
+            self.first_frame = self._load_frame_rgb(0)
+            self.height, self.width = self.first_frame.shape[:2]
+        except Exception:
+            self.release()
+            raise
 
         self._last_frame_index: Optional[int] = None
         self.current_frame_timestamp: Optional[float] = None  # milliseconds
-        self._fps = float(fps) if fps and fps > 0 else 1.0
+        raw_fps = float(fps) if fps is not None else 1.0
+        self._fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0.0) else 1.0
 
     def __enter__(self) -> "TiffStackVideo":
         return self
@@ -472,16 +627,76 @@ class TiffStackVideo:
     def __exit__(self, *_exc) -> None:
         self.release()
 
+    @staticmethod
+    def _normalize_array_to_rgb_u8(raw_arr: np.ndarray) -> np.ndarray:
+        """Convert a 2D/3D uint8, uint16, int, or float TIFF page to RGB uint8."""
+        arr = np.asarray(raw_arr)
+        if arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[2] > 4:
+            arr = np.moveaxis(arr, 0, -1)
+        if arr.dtype == np.uint8:
+            if arr.ndim == 2:
+                return np.ascontiguousarray(cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB))
+            if arr.ndim == 3:
+                if arr.shape[2] == 1:
+                    return np.ascontiguousarray(
+                        cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2RGB)
+                    )
+                if arr.shape[2] >= 3:
+                    return np.ascontiguousarray(arr[:, :, :3])
+            raise ValueError(f"Unsupported uint8 TIFF frame shape: {arr.shape}")
+
+        if arr.ndim not in (2, 3):
+            raise ValueError(f"Unsupported TIFF frame shape: {arr.shape}")
+        raw_f32 = arr.astype(np.float32, copy=False)
+        if raw_f32.ndim == 3 and raw_f32.shape[2] == 1:
+            raw_f32 = raw_f32[:, :, 0]
+        elif raw_f32.ndim == 3 and raw_f32.shape[2] > 3:
+            raw_f32 = raw_f32[:, :, :3]
+        finite_mask = np.isfinite(raw_f32)
+        if np.any(finite_mask):
+            finite_vals = raw_f32[finite_mask]
+            lo = float(finite_vals.min())
+            hi = float(finite_vals.max())
+        else:
+            lo, hi = 0.0, 0.0
+        if not finite_mask.all():
+            raw_f32 = np.where(finite_mask, raw_f32, lo)
+        if hi > lo:
+            scaled = np.clip((raw_f32 - lo) / (hi - lo) * 255.0, 0.0, 255.0)
+            norm_u8 = np.rint(scaled).astype(np.uint8)
+        else:
+            fill_val = 255 if hi > 0 else 0
+            norm_u8 = np.full(raw_f32.shape, fill_val, dtype=np.uint8)
+        if norm_u8.ndim == 2:
+            return np.ascontiguousarray(cv2.cvtColor(norm_u8, cv2.COLOR_GRAY2RGB))
+        return np.ascontiguousarray(norm_u8)
+
     def _load_frame_rgb(self, index: int) -> np.ndarray:
         frame_index = int(index)
         with self._lock:
-            if self._released or self._pil is None:
+            if self._released or (
+                self._pil is None
+                and self._tiff_file is None
+                and self._tiff_series_array is None
+            ):
                 raise RuntimeError(f"TIFF reader has been released: {self.tiff_path}")
             if frame_index < 0 or frame_index >= self.total_frames():
                 raise KeyError(f"Frame index out of bounds: {frame_index}")
 
             if frame_index == 0 and getattr(self, "first_frame", None) is not None:
                 return self.first_frame.copy()
+
+            if self._pil is None:
+                try:
+                    if self._tiff_series_array is not None:
+                        raw_arr = self._tiff_series_array[frame_index]
+                    else:
+                        raw_arr = self._tiff_file.pages[frame_index].asarray()
+                    return self._normalize_array_to_rgb_u8(raw_arr)
+                except Exception as e:
+                    raise KeyError(
+                        f"Failed to read TIFF frame {frame_index} via tifffile: {e}"
+                    ) from e
 
             # Seeking is cheap for TIFFs; PIL handles page offsets internally.
             try:
@@ -495,31 +710,8 @@ class TiffStackVideo:
             # TIFFs) instead of letting Pillow clip values > 255 to solid white.
             try:
                 raw_arr = np.asarray(img)
-                if raw_arr.dtype != np.uint8 and raw_arr.ndim == 2:
-                    raw_f32 = raw_arr.astype(np.float32, copy=False)
-                    finite_mask = np.isfinite(raw_f32)
-                    if not finite_mask.all():
-                        raw_f32 = np.nan_to_num(
-                            raw_f32, nan=0.0, posinf=0.0, neginf=0.0
-                        )
-                    lo = float(raw_f32.min()) if raw_f32.size else 0.0
-                    hi = float(raw_f32.max()) if raw_f32.size else 0.0
-                    if hi > lo:
-                        norm_u8 = np.empty(raw_f32.shape, dtype=np.uint8)
-                        cv2.normalize(
-                            raw_f32,
-                            norm_u8,
-                            0,
-                            255,
-                            cv2.NORM_MINMAX,
-                            dtype=cv2.CV_8U,
-                        )
-                    else:
-                        fill_val = 255 if hi > 0 else 0
-                        norm_u8 = np.full(raw_f32.shape, fill_val, dtype=np.uint8)
-                    return np.ascontiguousarray(
-                        cv2.cvtColor(norm_u8, cv2.COLOR_GRAY2RGB)
-                    )
+                if raw_arr.dtype != np.uint8 and raw_arr.ndim in (2, 3):
+                    return self._normalize_array_to_rgb_u8(raw_arr)
                 if img.mode != "RGB":
                     img = img.convert("RGB")
                 arr = np.array(img, copy=True)
@@ -534,7 +726,7 @@ class TiffStackVideo:
     def get_first_frame(self) -> np.ndarray:
         with self._lock:
             if self.first_frame is not None:
-                return self.first_frame
+                return self.first_frame.copy()
             return self.load_frame(0)
 
     def get_width(self) -> int:
@@ -565,25 +757,30 @@ class TiffStackVideo:
     def get_frames_in_batches(
         self, start_frame: int, end_frame: int, batch_size: int
     ) -> Generator[np.ndarray, None, None]:
-        if start_frame >= end_frame:
+        start_idx = int(start_frame)
+        end_idx = int(end_frame)
+        if start_idx < 0:
+            raise ValueError("Start frame must be non-negative.")
+        if start_idx >= end_idx:
             raise ValueError("Start frame must be less than end frame.")
 
-        end_frame = min(int(end_frame), self.total_frames())
+        end_idx = min(end_idx, self.total_frames())
         batch_size = max(1, int(batch_size))
-        if end_frame - start_frame < batch_size:
-            batch_size = max(1, end_frame - int(start_frame))
-
-        for batch_start in range(int(start_frame), end_frame, batch_size):
-            batch_end = min(batch_start + batch_size, end_frame)
+        for batch_start in range(start_idx, end_idx, batch_size):
+            batch_end = min(batch_start + batch_size, end_idx)
             for frame_number in range(batch_start, batch_end):
                 yield self.load_frame(frame_number)
 
     def get_frames_between(self, start_frame: int, end_frame: int) -> np.ndarray:
-        if start_frame >= end_frame:
+        start_idx = int(start_frame)
+        end_idx = int(end_frame)
+        if start_idx < 0:
+            raise ValueError("Start frame must be non-negative.")
+        if start_idx >= end_idx:
             raise ValueError("Start frame must be less than end frame.")
-        end_frame = min(int(end_frame), self.total_frames())
+        end_idx = min(end_idx, self.total_frames())
         frames: List[np.ndarray] = []
-        for frame_number in range(int(start_frame), end_frame):
+        for frame_number in range(start_idx, end_idx):
             frames.append(self.load_frame(frame_number))
         return np.stack(frames) if frames else np.zeros((0, 0, 0, 0), dtype=np.uint8)
 
@@ -599,6 +796,7 @@ class TiffStackVideo:
         self._released = True
         self.first_frame = None
         self._last_frame_index = None
+        self._tiff_series_array = None
         pil = getattr(self, "_pil", None)
         self._pil = None
         if pil is not None:
@@ -607,6 +805,16 @@ class TiffStackVideo:
             except (OSError, RuntimeError, AttributeError, ValueError):
                 logger.debug(
                     "Failed to close PIL TIFF handle during release",
+                    exc_info=True,
+                )
+        tf = getattr(self, "_tiff_file", None)
+        self._tiff_file = None
+        if tf is not None:
+            try:
+                tf.close()
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                logger.debug(
+                    "Failed to close tifffile handle during release",
                     exc_info=True,
                 )
 
@@ -660,35 +868,32 @@ class PdfPageStackVideo:
         self._lock = threading.RLock()
         self._released = False
         self.dpi = max(72, min(600, int(dpi or DEFAULT_PDF_PAGE_DPI)))
-        self._fps = float(fps) if fps and fps > 0 else 1.0
+        raw_fps = float(fps) if fps is not None else 1.0
+        self._fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0.0) else 1.0
         self._max_cached_pages = max(1, int(max_cached_pages or 8))
         self._page_cache: "OrderedDict[int, np.ndarray]" = OrderedDict()
 
         doc = pymupdf.open(str(self.pdf_path))
+        self._doc = doc
         try:
             if bool(getattr(doc, "needs_pass", False)):
                 auth = getattr(doc, "authenticate", None)
                 if callable(auth):
                     auth("")
+                if bool(getattr(doc, "needs_pass", False)):
+                    raise ValueError(
+                        f"PDF document is password-protected: {self.pdf_path}"
+                    )
             page_count = int(getattr(doc, "page_count", len(doc)))
             if page_count <= 0:
-                doc.close()
                 raise ValueError(f"PDF document contains no pages: {self.pdf_path}")
+            self.frame_count = page_count
+            self.first_frame = self._render_page_rgb(0)
+            self.height, self.width = self.first_frame.shape[:2]
         except Exception:
-            try:
-                doc.close()
-            except (OSError, RuntimeError, AttributeError, ValueError):
-                logger.debug(
-                    "Failed to close PDF document %s after init error",
-                    self.pdf_path,
-                    exc_info=True,
-                )
+            self.release()
             raise
 
-        self._doc = doc
-        self.frame_count = page_count
-        self.first_frame = self._render_page_rgb(0)
-        self.height, self.width = self.first_frame.shape[:2]
         self._last_frame_index: Optional[int] = None
         self.current_frame_timestamp: Optional[float] = None
 
@@ -711,17 +916,10 @@ class PdfPageStackVideo:
                 self._page_cache.move_to_end(idx)
                 return cached.copy()
 
+            from annolid.core.media.pdf_render import render_pdf_page_rgb
+
             page = self._doc.load_page(idx)
-            pix = page.get_pixmap(dpi=self.dpi, alpha=False)
-            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-                pix.height, pix.width, pix.n
-            )
-            if pix.n == 1:
-                rgb = np.ascontiguousarray(np.repeat(arr, 3, axis=2))
-            elif pix.n == 4:
-                rgb = np.ascontiguousarray(arr[:, :, :3])
-            else:
-                rgb = np.ascontiguousarray(arr.copy())
+            rgb = render_pdf_page_rgb(page, dpi=self.dpi)
 
             self._page_cache[idx] = rgb
             self._page_cache.move_to_end(idx)
@@ -732,7 +930,7 @@ class PdfPageStackVideo:
     def get_first_frame(self) -> np.ndarray:
         with self._lock:
             if self.first_frame is not None:
-                return self.first_frame
+                return self.first_frame.copy()
             return self.load_frame(0)
 
     def get_width(self) -> int:
@@ -762,20 +960,28 @@ class PdfPageStackVideo:
     def get_frames_in_batches(
         self, start_frame: int, end_frame: int, batch_size: int
     ) -> Generator[np.ndarray, None, None]:
-        if start_frame >= end_frame:
+        start_idx = int(start_frame)
+        end_idx = int(end_frame)
+        if start_idx < 0:
+            raise ValueError("Start frame must be non-negative.")
+        if start_idx >= end_idx:
             raise ValueError("Start frame must be less than end frame.")
-        end_frame = min(int(end_frame), self.total_frames())
+        end_idx = min(end_idx, self.total_frames())
         batch_size = max(1, int(batch_size))
-        for batch_start in range(int(start_frame), end_frame, batch_size):
-            batch_end = min(batch_start + batch_size, end_frame)
+        for batch_start in range(start_idx, end_idx, batch_size):
+            batch_end = min(batch_start + batch_size, end_idx)
             for idx in range(batch_start, batch_end):
                 yield self.load_frame(idx)
 
     def get_frames_between(self, start_frame: int, end_frame: int) -> np.ndarray:
-        if start_frame >= end_frame:
+        start_idx = int(start_frame)
+        end_idx = int(end_frame)
+        if start_idx < 0:
+            raise ValueError("Start frame must be non-negative.")
+        if start_idx >= end_idx:
             raise ValueError("Start frame must be less than end frame.")
-        end_frame = min(int(end_frame), self.total_frames())
-        frames = [self.load_frame(idx) for idx in range(int(start_frame), end_frame)]
+        end_idx = min(end_idx, self.total_frames())
+        frames = [self.load_frame(idx) for idx in range(start_idx, end_idx)]
         if not frames:
             return np.zeros((0, 0, 0, 0), dtype=np.uint8)
         return np.stack(frames)
@@ -810,16 +1016,18 @@ class PdfPageStackVideo:
 
 
 def extract_frames(
-    video_file="None",
-    num_frames=100,
+    video_file: Optional[str] = None,
+    num_frames: int = 100,
     out_dir=None,
-    show_flow=False,
-    algo="flow",
-    keep_first_frame=False,
-    sub_clip=False,
+    show_flow: bool = False,
+    algo: str = "flow",
+    keep_first_frame: bool = False,
+    sub_clip: bool = False,
     start_seconds=None,
     end_seconds=None,
-    prediction=True,
+    prediction: bool = True,
+    *,
+    seed: Optional[int] = None,
 ):
     """
     Extract frames from the given video file.
@@ -828,6 +1036,14 @@ def extract_frames(
     Or you can save all the frames by providing `num_frames` = -1.
 
     """
+    if not video_file or str(video_file) == "None":
+        logger.error("No video_file provided to extract_frames.")
+        return
+    if algo not in _LEGACY_EXTRACT_ALGOS:
+        raise ValueError(
+            f"Unsupported frame extraction algo {algo!r}. "
+            f"Expected one of: {', '.join(sorted(_LEGACY_EXTRACT_ALGOS))}."
+        )
 
     uses_direct_smart = algo in ("uniform", "kmeans", "hybrid", "farthest") or (
         algo == "flow" and not show_flow and not prediction
@@ -858,10 +1074,8 @@ def extract_frames(
     # add extracting methods to folder name
     out_dir = f"{out_dir}_{algo}"
 
-    if not os.path.exists(out_dir):
-        os.makedirs(out_dir, exist_ok=True)
-
     if algo == "keyframes":
+        os.makedirs(out_dir, exist_ok=True)
         out_dir = key_frames(
             video_file,
             out_dir,
@@ -911,18 +1125,35 @@ def extract_frames(
         yield 100, f"Done. Extracted {len(res.saved_paths)} frames to {res.output_dir}"
         return
 
-    cap = cv2.VideoCapture(video_file)
+    cap = cv2.VideoCapture(str(video_file))
     if not cap.isOpened():
         cap.release()
         logger.error("Unable to open video file %s.", video_file)
         return
     flow_window_opened = False
     try:
-        n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        current_frame_number = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+        meta = probe_capture_metadata(cap, video_file, cv2_module=cv2)
+        n_frames = int(meta.frame_count)
+        if num_frames < -1:
+            logger.error("Invalid num_frames=%s for %s.", num_frames, video_file)
+            return
+        if num_frames == 0:
+            yield 100, f"Done. Frames located at {out_dir}"
+            return
+        if n_frames > 0 and num_frames > n_frames:
+            logger.warning(
+                "Requested num_frames=%s exceeds video frame count (%s); clamping.",
+                num_frames,
+                n_frames,
+            )
+            num_frames = n_frames
+
+        os.makedirs(out_dir, exist_ok=True)
+        current_frame_number = 0
         subtractor = cv2.createBackgroundSubtractorMOG2()
         keeped_frames = []
         heap_seq = 0
+        rng = random.Random(seed) if seed is not None else random
 
         ret, old_frame = cap.read()
         if not ret or old_frame is None:
@@ -936,29 +1167,27 @@ def extract_frames(
             )
             cv2.imwrite(out_frame_file, old_frame)
 
-        if num_frames < -1 or (n_frames > 0 and num_frames > n_frames):
-            logger.error(
-                "Invalid num_frames=%s for %s; video has %s frames.",
-                num_frames,
-                video_file,
-                n_frames,
-            )
-            return
-        elif num_frames == 1 and keep_first_frame:
+        if num_frames == 1 and keep_first_frame:
             logger.info("Please check your first frame here %s", out_dir)
+            yield 100, f"Done. Frames located at {out_dir}"
             return
-        elif num_frames >= 2:
-            # if save the first frame and the last frame
-            # so to make the number of extract frames
-            # as the user provided exactly
-            if keep_first_frame:
-                num_frames -= 1
+        if num_frames >= 2 and keep_first_frame:
+            # Reserve 1 slot for the already-saved first frame.
+            num_frames -= 1
 
         old_mask = (
             (subtractor.apply(old_frame) > 127).astype(np.uint8) * 255
             if (algo == "flow" and num_frames != -1)
             else None
         )
+
+        flow_fn = None
+        hsv_fn = None
+        if algo == "flow" and num_frames != -1:
+            from annolid.motion.optical_flow import (
+                compute_optical_flow_field as flow_fn,
+                flow_polar_to_hsv_bgr as hsv_fn,
+            )
 
         # keeped frame index
         ki = 0
@@ -967,11 +1196,13 @@ def extract_frames(
             heap_seq += 1
             ki = 1
 
+        frame_seq = 1
         while ret:
-            frame_number = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
+            frame_number = frame_seq
+            frame_seq += 1
 
             progress_percent = ((frame_number + 1) / max(n_frames, 1)) * 100
 
@@ -984,14 +1215,14 @@ def extract_frames(
                 if len(keeped_frames) < num_frames:
                     keeped_frames.append((ki, heap_seq, frame_number, frame))
                 else:
-                    j = random.randrange(ki + 1)
+                    j = rng.randrange(ki + 1)
                     if j < num_frames:
                         keeped_frames[j] = (j, heap_seq, frame_number, frame)
                 heap_seq += 1
                 ki += 1
                 yield progress_percent, f"Processed {ki} frames."
                 continue
-            if algo == "flow" and num_frames != -1:
+            if algo == "flow" and num_frames != -1 and flow_fn is not None:
                 raw_mask = subtractor.apply(frame)
                 # Exclude MOG2 shadow pixels (value 127) so shadows don't inject spurious edges.
                 mask = (raw_mask > 127).astype(np.uint8) * 255
@@ -1001,12 +1232,7 @@ def extract_frames(
                 out_frame = cv2.bitwise_and(frame, frame, mask=mask)
                 old_out_frame = cv2.bitwise_and(old_frame, old_frame, mask=old_mask)
                 try:
-                    from annolid.motion.optical_flow import (
-                        compute_optical_flow_field,
-                        flow_polar_to_hsv_bgr,
-                    )
-
-                    flow = compute_optical_flow_field(
+                    flow = flow_fn(
                         old_out_frame,
                         out_frame,
                         prefer_cuda=False,
@@ -1019,9 +1245,9 @@ def extract_frames(
                         farneback_poly_sigma=1.2,
                     )
 
-                    if show_flow:
+                    if show_flow and hsv_fn is not None:
                         mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-                        rgb = flow_polar_to_hsv_bgr(mag, ang, angle_in_degrees=False)
+                        rgb = hsv_fn(mag, ang, angle_in_degrees=False)
                     else:
                         mag = np.hypot(flow[..., 0], flow[..., 1])
 
@@ -1082,7 +1308,10 @@ def extract_frames(
     finally:
         cap.release()
         if flow_window_opened:
-            cv2.destroyAllWindows()
+            try:
+                cv2.destroyWindow("Frame")
+            except cv2.error:
+                pass
     yield 100, f"Done. Frames located at {out_dir}"
 
 
@@ -1091,20 +1320,14 @@ def track(video_file=None, name=None, weights=None):
 
 
 def extract_video_metadata(cap):
-    """Extract video metadata
-
-    Args:
-        cap (VideoCapture): cv2 VideoCapture object
-
-    Returns:
-        dict : dict of video metadata
-    """
+    """Extract sanitized video metadata from an open OpenCV VideoCapture."""
+    meta = probe_capture_metadata(cap, "", cv2_module=cv2)
     meta_data = {
-        "frame_width": cap.get(cv2.CAP_PROP_FRAME_WIDTH),
-        "frame_height": cap.get(cv2.CAP_PROP_FRAME_HEIGHT),
-        "fps": cap.get(cv2.CAP_PROP_FPS),
+        "frame_width": float(meta.width),
+        "frame_height": float(meta.height),
+        "fps": float(meta.fps),
         "format": cap.get(cv2.CAP_PROP_FORMAT),
-        "frame_count": cap.get(cv2.CAP_PROP_FRAME_COUNT),
+        "frame_count": float(meta.frame_count),
         "fourcc": cap.get(cv2.CAP_PROP_FOURCC),
         "mode": cap.get(cv2.CAP_PROP_MODE),
     }
@@ -1136,36 +1359,48 @@ def extract_frames_from_video(
         List[str]: Paths to the extracted frame images (may be empty).
     """
 
-    video_path = Path(video_path)
-    if not video_path.exists():
-        raise FileNotFoundError(f"Video file not found: {video_path}")
+    video_path_obj = Path(video_path).expanduser()
+    if not video_path_obj.exists():
+        raise FileNotFoundError(f"Video file not found: {video_path_obj}")
+    ext = _normalize_image_format(image_format)
 
-    if output_folder is None:
-        output_folder = video_path.with_suffix("").as_posix()
-    os.makedirs(output_folder, exist_ok=True)
+    out_dir = (
+        Path(output_folder).expanduser()
+        if output_folder is not None
+        else video_path_obj.with_suffix("")
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    cap = cv2.VideoCapture(str(video_path))
+    cap = cv2.VideoCapture(str(video_path_obj))
     saved_paths: List[str] = []
     try:
         if not cap or not cap.isOpened():
-            raise RuntimeError(f"Unable to open video: {video_path}")
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+            raise RuntimeError(f"Unable to open video: {video_path_obj}")
+        meta = probe_capture_metadata(cap, video_path_obj, cv2_module=cv2)
+        frame_count = int(meta.frame_count)
         if frame_count <= 0:
             return []
 
-        if frame_indices:
+        if frame_indices is not None:
             indices = sorted(
                 {int(idx) for idx in frame_indices if 0 <= int(idx) < frame_count}
             )
         else:
-            if num_frames <= 1:
+            n_req = int(num_frames)
+            if n_req == 0:
+                return []
+            if n_req < -1:
+                raise ValueError(f"num_frames must be >= -1, got {num_frames}.")
+            if n_req == -1:
+                indices = list(range(frame_count))
+            elif n_req == 1:
                 indices = [frame_count // 2]
             else:
-                num_frames = min(num_frames, frame_count)
+                n_take = min(n_req, frame_count)
                 indices = (
                     [
-                        int(round(i * (frame_count - 1) / (num_frames - 1)))
-                        for i in range(num_frames)
+                        int(round(i * (frame_count - 1) / (n_take - 1)))
+                        for i in range(n_take)
                     ]
                     if frame_count > 1
                     else [0]
@@ -1187,14 +1422,14 @@ def extract_frames_from_video(
             if name_pattern:
                 try:
                     filename = name_pattern.format(
-                        video_stem=video_path.stem, frame=idx
+                        video_stem=video_path_obj.stem, frame=idx
                     )
                 except Exception:
-                    filename = f"{video_path.stem}_{idx:09d}.{image_format}"
+                    filename = f"{video_path_obj.stem}_{idx:09d}.{ext}"
             else:
-                filename = f"{video_path.stem}_frame{idx:09d}.{image_format}"
-            out_path = Path(output_folder) / filename
-            if cv2.imwrite(str(out_path), frame):
+                filename = f"{video_path_obj.stem}_frame{idx:09d}.{ext}"
+            out_path = _safe_child_path(out_dir, filename)
+            if _atomic_imwrite_bgr(out_path, frame):
                 saved_paths.append(str(out_path))
     finally:
         cap.release()
@@ -1210,26 +1445,35 @@ def extract_frames_from_videos(input_folder, output_folder=None, num_frames=5):
         output_folder (str): Path to the folder to save extracted frames. Defaults to './extracted_frames'.
         num_frames (int): Number of frames to extract. Defaults to 5.
     """
-    # Set default output folder if not provided
-    if output_folder is None:
-        output_folder = os.path.join(os.getcwd(), "extracted_frames")
+    in_dir = Path(input_folder).expanduser()
+    if not in_dir.is_dir():
+        raise FileNotFoundError(f"Input video folder not found: {in_dir}")
 
-    # Ensure the output folder exists
-    os.makedirs(output_folder, exist_ok=True)
+    out_dir = (
+        Path(output_folder).expanduser()
+        if output_folder is not None
+        else Path.cwd() / "extracted_frames"
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Loop through all video files in the input folder in deterministic sorted order
-    for video_file in sorted(os.listdir(input_folder)):
-        video_path = os.path.join(input_folder, video_file)
-        if not video_file.lower().endswith(
-            (".mp4", ".avi", ".mov", ".mkv", ".mpg", ".mpeg", ".webm", ".m4v")
-        ):
-            continue  # Skip non-video files
+    video_files = get_video_files(in_dir)
+    stem_counts: dict[str, int] = {}
+    for vp in video_files:
+        stem = Path(vp).stem
+        stem_counts[stem] = stem_counts.get(stem, 0) + 1
 
+    for video_path in video_files:
+        vp = Path(video_path)
+        name_pattern = None
+        if stem_counts.get(vp.stem, 0) > 1:
+            ext_tag = vp.suffix.lstrip(".").lower() or "vid"
+            name_pattern = f"{{video_stem}}_{ext_tag}_frame{{frame:09d}}.png"
         try:
             extract_frames_from_video(
-                video_path,
-                output_folder,
+                str(vp),
+                str(out_dir),
                 num_frames=num_frames,
+                name_pattern=name_pattern,
             )
         except Exception as exc:
-            logger.warning("Skipping %s: %s", video_file, exc)
+            logger.warning("Skipping %s: %s", vp.name, exc)

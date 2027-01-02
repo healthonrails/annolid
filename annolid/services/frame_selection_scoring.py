@@ -26,13 +26,19 @@ def _compute_quality_keep_mask(
     n = int(sharpness.shape[0])
     if n == 0 or n <= min_keep:
         return np.ones((n,), dtype=bool)
-    med_sharp = float(np.median(sharpness)) if n > 0 else 0.0
+    sharp_clean = np.nan_to_num(
+        np.asarray(sharpness, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    luma_clean = np.nan_to_num(
+        np.asarray(luma, dtype=np.float32), nan=0.0, posinf=255.0, neginf=0.0
+    )
+    med_sharp = float(np.median(sharp_clean)) if n > 0 else 0.0
     sharp_floor = max(4.0, 0.22 * med_sharp) if med_sharp > 12.0 else 0.0
-    keep = (sharpness >= sharp_floor) & (luma >= 8.0)
+    keep = (sharp_clean >= sharp_floor) & (luma_clean >= 8.0)
     if int(np.sum(keep)) >= min_keep:
         return keep
     # Safety fallback: keep the sharpest min_keep frames.
-    order = np.argsort(-sharpness)
+    order = np.argsort(-sharp_clean)
     fallback = np.zeros((n,), dtype=bool)
     fallback[order[:min_keep]] = True
     return fallback
@@ -41,11 +47,14 @@ def _compute_quality_keep_mask(
 def _normalize_0_1(values: np.ndarray) -> np.ndarray:
     if values.size == 0:
         return values.astype(np.float32, copy=False)
-    vmin = float(np.min(values))
-    vmax = float(np.max(values))
+    clean = np.nan_to_num(
+        np.asarray(values, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    vmin = float(np.min(clean))
+    vmax = float(np.max(clean))
     if vmax - vmin <= 1e-6:
-        return np.zeros_like(values, dtype=np.float32)
-    return ((values - vmin) / (vmax - vmin)).astype(np.float32, copy=False)
+        return np.zeros_like(clean, dtype=np.float32)
+    return ((clean - vmin) / (vmax - vmin)).astype(np.float32, copy=False)
 
 
 def _format_selection_reason(
@@ -121,12 +130,29 @@ def _filter_candidate_pool(
         # For strided embedding indices where a labeled frame may fall between sampled
         # indices, map nearby labeled frames to their nearest candidate within stride/2.
         if len(cand_arr) > 1 and len(seed_rows) < len(labeled_in_range):
-            approx_step = int(max(1, round(float(np.median(np.diff(cand_arr))))))
+            order = np.argsort(cand_arr)
+            sorted_cands = cand_arr[order]
+            diffs = np.diff(sorted_cands)
+            pos_diffs = diffs[diffs > 0]
+            approx_step = (
+                int(max(1, round(float(np.median(pos_diffs)))))
+                if pos_diffs.size > 0
+                else 1
+            )
             tol = max(1, approx_step // 2)
-            for lf in sorted(labeled_in_range):
-                pos = int(np.argmin(np.abs(cand_arr - int(lf))))
-                if abs(int(cand_arr[pos]) - int(lf)) <= tol:
-                    seed_rows.add(pos)
+            lf_arr = np.asarray(sorted(labeled_in_range), dtype=np.int64)
+            right_idx = np.clip(
+                np.searchsorted(sorted_cands, lf_arr), 0, len(sorted_cands) - 1
+            )
+            left_idx = np.clip(right_idx - 1, 0, len(sorted_cands) - 1)
+            right_dist = np.abs(sorted_cands[right_idx] - lf_arr)
+            left_dist = np.abs(sorted_cands[left_idx] - lf_arr)
+            use_left = left_dist <= right_dist
+            nearest_sorted = np.where(use_left, left_idx, right_idx)
+            nearest_dist = np.where(use_left, left_dist, right_dist)
+            within = nearest_sorted[nearest_dist <= tol]
+            if within.size > 0:
+                seed_rows.update(int(order[pos]) for pos in within.tolist())
         if seed_rows:
             seed_features = feat_matrix[sorted(seed_rows)]
 

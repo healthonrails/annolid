@@ -21,7 +21,42 @@ FPS = 30
 
 
 _VIDEO_EXTENSIONS = (".mpg", ".mpeg", ".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v")
-_CLIP_TS_SUFFIX_RE = re.compile(r"_\d+(?:\.\d+)?-\d+(?:\.\d+)?$")
+_CLIP_TS_SUFFIX_RE = re.compile(
+    r"_\d+(?:\.\d+)?(?:[eE][+-]?\d+)?-\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$"
+)
+
+
+def _parse_trial_time_seconds(raw_value: object) -> Optional[float]:
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, (float, np.floating)):
+        val = float(raw_value)
+        return val if math.isfinite(val) else None
+    if isinstance(raw_value, (int, np.integer)) and not isinstance(raw_value, bool):
+        return float(raw_value)
+    text = str(raw_value).strip()
+    if not text or text.lower() in {"nan", "none", "null", "na", "n/a"}:
+        return None
+    try:
+        from annolid.behavior.events import parse_recording_seconds
+
+        parsed = parse_recording_seconds(text)
+        if parsed is not None and math.isfinite(float(parsed)):
+            return float(parsed)
+    except (ImportError, TypeError, ValueError):
+        pass
+    try:
+        val = float(text)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
+def _normalize_behavior_label(raw_value: object) -> str:
+    if raw_value is None or pd.isna(raw_value):
+        return "unlabeled"
+    text = str(raw_value).strip()
+    return text if text else "unlabeled"
 
 
 class BehaviorDataset(Dataset):
@@ -55,11 +90,22 @@ class BehaviorDataset(Dataset):
         :param val_ratio: Ratio of data for validation.
         :param random_seed: Random seed for reproducibility.
         """
+        if int(num_frames) <= 0:
+            raise ValueError(f"num_frames must be positive, got {num_frames!r}.")
+        if not math.isfinite(float(clip_len)) or float(clip_len) <= 0.0:
+            raise ValueError(f"clip_len must be finite and positive, got {clip_len!r}.")
+        if not math.isfinite(float(fps)) or float(fps) <= 0.0:
+            raise ValueError(f"fps must be finite and positive, got {fps!r}.")
+
         self.video_folder = video_folder
-        self.num_frames = num_frames
-        self.clip_len = clip_len
-        self.fps = fps
-        self.video_ext = video_ext
+        self.num_frames = int(num_frames)
+        self.clip_len = float(clip_len)
+        self.fps = float(fps)
+        self.video_ext = (
+            f".{str(video_ext).strip().lstrip('.')}"
+            if video_ext and str(video_ext).strip()
+            else None
+        )
         self.transform = transform or ResizeCenterCropNormalize()
         self.split = split
         self.val_ratio = val_ratio
@@ -90,6 +136,8 @@ class BehaviorDataset(Dataset):
 
     @staticmethod
     def _source_group_for_video(video_file: str, annotations: pd.DataFrame) -> str:
+        from annolid.datasets._utils import sanitize_filename_component
+
         stem = os.path.splitext(os.path.basename(video_file))[0]
         stripped = _CLIP_TS_SUFFIX_RE.sub("", stem)
         if (
@@ -97,12 +145,20 @@ class BehaviorDataset(Dataset):
             and "Behavior" in annotations.columns
             and len(annotations) == 1
         ):
-            beh = (
-                str(annotations.iloc[0].get("Behavior") or "").strip().replace(" ", "_")
-            )
-            if beh and stripped.endswith(f"_{beh}"):
-                stripped = stripped[: -(len(beh) + 1)]
-            elif stripped.lower().endswith("_other"):
+            raw_beh = str(annotations.iloc[0].get("Behavior") or "").strip()
+            candidates = []
+            if raw_beh:
+                candidates.append(raw_beh.replace(" ", "_"))
+                sanitized = sanitize_filename_component(raw_beh, fallback="")
+                if sanitized and sanitized not in candidates:
+                    candidates.append(sanitized)
+            matched = False
+            for cand in sorted(candidates, key=len, reverse=True):
+                if stripped.endswith(f"_{cand}"):
+                    stripped = stripped[: -(len(cand) + 1)]
+                    matched = True
+                    break
+            if not matched and stripped.lower().endswith("_other"):
                 stripped = stripped[:-6]
             return stripped or video_file
         return video_file
@@ -116,11 +172,20 @@ class BehaviorDataset(Dataset):
             raise ValueError(
                 f"Unsupported split {split!r}; expected 'train', 'val', or 'all'."
             )
+        val_r = float(val_ratio)
+        if split_norm != "all" and (
+            not math.isfinite(val_r) or val_r < 0.0 or val_r >= 1.0
+        ):
+            raise ValueError(
+                f"val_ratio must be finite and in [0.0, 1.0), got {val_ratio!r}."
+            )
         all_indices = np.arange(
             sum(len(annotations) for annotations in self.all_annotations.values())
         )
-        if split_norm == "all" or float(val_ratio) <= 0.0:
+        if split_norm == "all":
             return all_indices.tolist()
+        if val_r <= 0.0:
+            return all_indices.tolist() if split_norm == "train" else []
         if len(all_indices) < 2:
             return all_indices.tolist() if split_norm == "train" else []
 
@@ -133,8 +198,11 @@ class BehaviorDataset(Dataset):
             grp = self._source_group_for_video(vkey, annotations)
             group_sizes[grp] += n_rows
             if "Behavior" in annotations.columns:
-                beh_series = annotations["Behavior"].fillna("unlabeled").astype(str)
-                group_labels[grp].update(beh_series.tolist())
+                beh_list = [
+                    _normalize_behavior_label(v)
+                    for v in annotations["Behavior"].tolist()
+                ]
+                group_labels[grp].update(beh_list)
             else:
                 group_labels[grp]["unlabeled"] += n_rows
             group_row_ranges.append((grp, offset, offset + n_rows))
@@ -146,7 +214,7 @@ class BehaviorDataset(Dataset):
             assignment = assign_groups_to_splits(
                 group_sizes,
                 group_label_counts=group_labels,
-                val_ratio=float(val_ratio),
+                val_ratio=val_r,
                 test_ratio=0.0,
                 seed=int(random_seed),
             )
@@ -161,33 +229,31 @@ class BehaviorDataset(Dataset):
                 target.extend(range(start_i, end_i))
             return train_indices_list if split_norm == "train" else val_indices_list
 
-        # Single source video fallback: stratified split on labels.
-        labels: List[int] = []
-        unlabeled_id = self.label_mapping["unlabeled"]
-        for _video_file, annotations in self.all_annotations.items():
-            if "Behavior" in annotations.columns:
-                for beh in annotations["Behavior"].fillna("unlabeled").tolist():
-                    labels.append(self.label_mapping.get(beh, unlabeled_id))
-            else:
-                labels.extend([unlabeled_id] * len(annotations))
-
-        from sklearn.model_selection import train_test_split
-
-        try:
-            train_indices, val_indices = train_test_split(
-                all_indices,
-                test_size=val_ratio,
-                stratify=labels,
-                random_state=random_seed,
+        # Single source video fallback: contiguous temporal block split (prevents
+        # temporally adjacent overlapping clips from leaking across train/val and
+        # avoids hard optional scikit-learn dependency).
+        logger.warning(
+            "Only 1 source video group detected; using contiguous temporal train/val block split."
+        )
+        n_total = int(len(all_indices))
+        n_val = max(1, min(n_total - 1, int(round(n_total * val_r))))
+        only_df = next(iter(self.all_annotations.values()))
+        if "Trial time" in only_df.columns:
+            order = sorted(
+                range(n_total),
+                key=lambda i: (
+                    _parse_trial_time_seconds(only_df.iloc[i].get("Trial time"))
+                    is None,
+                    _parse_trial_time_seconds(only_df.iloc[i].get("Trial time")) or 0.0,
+                    i,
+                ),
             )
-        except ValueError:
-            train_indices, val_indices = train_test_split(
-                all_indices,
-                test_size=val_ratio,
-                random_state=random_seed,
-            )
-
-        return train_indices.tolist() if split_norm == "train" else val_indices.tolist()
+        else:
+            order = list(range(n_total))
+        val_set = set(order[n_total - n_val :])
+        train_out = [int(i) for i in order if i not in val_set]
+        val_out = [int(i) for i in order if i in val_set]
+        return train_out if split_norm == "train" else val_out
 
     def get_num_classes(self) -> int:
         return len(self.label_mapping)
@@ -196,33 +262,24 @@ class BehaviorDataset(Dataset):
         return len(self.indices)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int, str]:
-        """
-        Fetches data for the given index within the split. Handles potential errors.
-        """
+        """Fetches data for the given index within the split."""
         index = self.indices[idx]
-
         video_file, row_index, annotations = self.get_video_and_row_index(index)
-
-        video_path = video_file  # Path is already complete
-        behavior = annotations.iloc[row_index].get("Behavior", "unlabeled")
+        video_path = video_file
+        raw_beh = (
+            annotations.iloc[row_index].get("Behavior", "unlabeled")
+            if "Behavior" in annotations.columns
+            else "unlabeled"
+        )
+        behavior = _normalize_behavior_label(raw_beh)
         label = self.label_mapping.get(behavior, self.label_mapping["unlabeled"])
-        frames = self.load_video_frames(video_path, row_index, annotations)
-
-        if frames is None:
-            # Or handle differently
+        frames_tensor = self._decode_frames(
+            video_path, row_index, annotations, transform=self.transform
+        )
+        if frames_tensor is None:
             raise ValueError(
                 f"Failed to load frames for video {video_path} at row {row_index}"
             )
-
-        processed_frames = []
-        for frame_tensor in frames:
-            if self.transform:
-                processed_frames.append(self.transform(frame_tensor))
-            else:
-                processed_frames.append(frame_tensor)
-
-        frames_tensor = torch.stack(processed_frames)
-
         return frames_tensor, label, video_path
 
     def fetch_data(self, index: int) -> Optional[Tuple[torch.Tensor, int, str]]:
@@ -233,29 +290,18 @@ class BehaviorDataset(Dataset):
                 if os.path.exists(video_file)
                 else os.path.join(self.video_folder, video_file)
             )
-
-            # Default to "unlabeled" if "Behavior" column is missing
-            behavior = (
+            raw_beh = (
                 annotations.iloc[row_index]["Behavior"]
                 if "Behavior" in annotations.columns
                 else "unlabeled"
             )
+            behavior = _normalize_behavior_label(raw_beh)
             label = self.label_mapping.get(behavior, self.label_mapping["unlabeled"])
-
-            frames = self.load_video_frames(video_path, row_index, annotations)
-
-            if frames is None:
+            frames_tensor = self._decode_frames(
+                video_path, row_index, annotations, transform=self.transform
+            )
+            if frames_tensor is None:
                 return None
-
-            processed_frames = []
-            for frame_tensor in frames:
-                if self.transform:
-                    processed_frames.append(self.transform(frame_tensor))
-                else:
-                    processed_frames.append(frame_tensor)
-
-            frames_tensor = torch.stack(processed_frames)
-
             return frames_tensor, label, video_path
         except Exception as e:
             logger.error(f"Error fetching item at index {index}: {e}")
@@ -264,12 +310,13 @@ class BehaviorDataset(Dataset):
     def _matches_video_ext(self, filename: str) -> bool:
         low = str(filename or "").lower()
         if self.video_ext:
-            return low.endswith(str(self.video_ext).lower())
+            return low.endswith(self.video_ext.lower())
         return low.endswith(_VIDEO_EXTENSIONS)
 
     def load_annotations(self) -> Tuple[List[str], Dict[str, pd.DataFrame]]:
         video_files: List[str] = []
         all_annotations: Dict[str, pd.DataFrame] = {}
+        seen_csv_paths: set[str] = set()
 
         # 1. Prefer paired <video>.<ext> + <video>.csv annotations when present.
         for root, dirs, files in os.walk(self.video_folder):
@@ -281,8 +328,11 @@ class BehaviorDataset(Dataset):
                 csv_path = os.path.splitext(video_path)[0] + ".csv"
                 if not os.path.isfile(csv_path):
                     continue
+                csv_key = os.path.normcase(os.path.abspath(csv_path))
+                if csv_key in seen_csv_paths:
+                    continue
                 try:
-                    df = pd.read_csv(csv_path)
+                    df = pd.read_csv(csv_path, encoding="utf-8-sig")
                 except (
                     FileNotFoundError,
                     pd.errors.EmptyDataError,
@@ -293,6 +343,7 @@ class BehaviorDataset(Dataset):
                     logger.warning(f"Error parsing CSV for {video_path}. Skipping.")
                     continue
                 if len(df) > 0:
+                    seen_csv_paths.add(csv_key)
                     video_files.append(video_path)
                     all_annotations[video_path] = df
 
@@ -322,11 +373,14 @@ class BehaviorDataset(Dataset):
         return video_files, all_annotations
 
     def create_label_mapping(self) -> Dict[str, int]:
-        behaviors = set()
+        behaviors: set[str] = set()
         for annotations in self.all_annotations.values():
             if "Behavior" in annotations.columns:
-                behaviors.update(annotations["Behavior"].dropna().unique())
-        sorted_behaviors = sorted(behaviors, key=str)
+                for raw_val in annotations["Behavior"].dropna().tolist():
+                    norm = _normalize_behavior_label(raw_val)
+                    if norm != "unlabeled":
+                        behaviors.add(norm)
+        sorted_behaviors = sorted(behaviors)
         label_mapping = {behavior: i for i, behavior in enumerate(sorted_behaviors)}
         if "unlabeled" not in label_mapping:
             label_mapping["unlabeled"] = len(label_mapping)
@@ -335,48 +389,63 @@ class BehaviorDataset(Dataset):
     def load_video_frames(
         self, video_path: str, row_index: int, annotations: pd.DataFrame
     ) -> Optional[torch.Tensor]:
-        cap = cv2.VideoCapture(video_path)
-        try:
-            if not cap.isOpened():
+        return self._decode_frames(video_path, row_index, annotations, transform=None)
+
+    def _decode_frames(
+        self,
+        video_path: str,
+        row_index: int,
+        annotations: pd.DataFrame,
+        *,
+        transform: Optional[Callable] = None,
+    ) -> Optional[torch.Tensor]:
+        from annolid.utils.video_probe import open_video_capture, probe_capture_metadata
+
+        with open_video_capture(
+            video_path, raise_on_error=False, cv2_module=cv2
+        ) as cap:
+            if cap is None:
                 logger.error(f"Could not open video: {video_path}")
                 return None
 
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            meta = probe_capture_metadata(cap, video_path, cv2_module=cv2)
+            total_frames = int(meta.frame_count)
             if total_frames <= 0:
                 logger.error(f"Video has no readable frames: {video_path}")
                 return None
 
-            raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            eff_fps = (
-                raw_fps
-                if (math.isfinite(raw_fps) and raw_fps > 0.0)
-                else float(self.fps)
-            )
+            eff_fps = float(meta.fps) if meta.fps > 0.0 else float(self.fps)
             row = annotations.iloc[row_index]
-            trial_time = (
+            raw_trial_time = (
                 row.get("Trial time") if "Trial time" in annotations.columns else None
             )
-            if trial_time is None or pd.isna(trial_time):
+            parsed_time = _parse_trial_time_seconds(raw_trial_time)
+            if parsed_time is None:
                 start_frame = 0
                 end_frame = total_frames
             else:
-                start_frame = int(float(trial_time) * eff_fps)
-                clip_frames = max(1, int(self.clip_len * eff_fps))
-                start_frame = max(
-                    0, min(start_frame, max(0, total_frames - clip_frames))
-                )
+                start_frame = max(0, int(round(parsed_time * eff_fps)))
+                clip_frames = max(1, int(round(self.clip_len * eff_fps)))
+                if start_frame >= total_frames:
+                    start_frame = max(0, total_frames - 1)
                 end_frame = min(total_frames, start_frame + clip_frames)
 
-            frames = []
-            frame_indices = torch.linspace(
-                start_frame,
-                max(start_frame, end_frame - 1),
-                self.num_frames,
-                dtype=torch.int,
-            ).tolist()
+            frame_indices = (
+                np.rint(
+                    np.linspace(
+                        float(start_frame),
+                        float(max(start_frame, end_frame - 1)),
+                        self.num_frames,
+                    )
+                )
+                .astype(int)
+                .tolist()
+            )
 
-            # Avoid repeated GOP seeks when reading consecutive or near-consecutive frames.
-            next_pos: Optional[int] = None
+            # Avoid repeated GOP seeks when reading consecutive or near-consecutive frames,
+            # and apply optional frame transform inline to keep peak memory small.
+            frames: List[torch.Tensor] = []
+            next_pos: Optional[int] = 0
             last_idx: Optional[int] = None
             last_tensor: Optional[torch.Tensor] = None
             for i in frame_indices:
@@ -394,16 +463,28 @@ class BehaviorDataset(Dataset):
                 ret, frame = cap.read()
                 if ret and frame is not None:
                     next_pos = i + 1
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    tensor = torch.from_numpy(frame).permute(2, 0, 1).float() / 255.0
+                    if frame.ndim == 2:
+                        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
+                    elif frame.ndim == 3 and frame.shape[2] == 4:
+                        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
+                    elif frame.ndim == 3 and frame.shape[2] == 1:
+                        frame_rgb = cv2.cvtColor(frame[:, :, 0], cv2.COLOR_GRAY2RGB)
+                    else:
+                        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    tensor = (
+                        torch.from_numpy(frame_rgb).permute(2, 0, 1).float() / 255.0
+                    )
+                    if transform is not None:
+                        tensor = transform(tensor)
                     last_idx = i
                     last_tensor = tensor
                     frames.append(tensor)
+                elif last_tensor is not None and i >= max(0, total_frames - 4):
+                    # Container CAP_PROP_FRAME_COUNT can over-report by 1-3 frames on VFR/MPG.
+                    frames.append(last_tensor.clone())
                 else:
                     logger.warning(f"Failed to read frame {i} from {video_path}")
                     return None
-        finally:
-            cap.release()
 
         if len(frames) != self.num_frames:
             logger.warning(

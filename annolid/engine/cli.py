@@ -725,7 +725,7 @@ def _cmd_export_pose(args: argparse.Namespace) -> int:
         copy_images=not bool(args.no_copy_images),
         embed_images=bool(args.embed_images),
         write_config_yaml=not bool(args.no_config_yaml),
-        recursive=bool(args.recursive),
+        recursive=args.recursive,
         shape_mode=str(getattr(args, "shape_mode", "auto") or "auto"),
         fill_missing_frames=bool(getattr(args, "fill_missing_frames", False)),
         total_frames=getattr(args, "total_frames", None),
@@ -737,22 +737,46 @@ def _cmd_export_pose(args: argparse.Namespace) -> int:
 def _cmd_extract_frames(args: argparse.Namespace) -> int:
     from annolid.services.frame_selection import (
         FrameSelectionConfig,
+        get_task_profile,
         select_frames_for_labeling,
     )
+
+    task_name = str(getattr(args, "task", None) or "general")
+    profile = get_task_profile(task_name)
+    feature_backend = str(getattr(args, "features", None) or "auto")
 
     backend_params: dict[str, object] = {}
     model_name = getattr(args, "model_name", None)
     if model_name:
         backend_params["model_name"] = str(model_name)
+        backend_params["model_id"] = str(model_name)
 
     extract_images = not bool(getattr(args, "no_extract", False))
     min_gap = getattr(args, "min_gap", None)
     raw_max_candidates = getattr(args, "max_candidates", 600)
+    raw_algo = getattr(args, "algo", None)
+    algo = str(raw_algo) if raw_algo is not None else profile.default_algo
+    raw_num_frames = getattr(args, "num_frames", None)
+    num_frames = (
+        int(raw_num_frames)
+        if raw_num_frames is not None
+        else int(profile.default_num_frames)
+    )
+    raw_exclude_labeled = getattr(args, "exclude_labeled", None)
+    exclude_labeled = (
+        bool(raw_exclude_labeled)
+        if raw_exclude_labeled is not None
+        else (bool(profile.exclude_labeled) if profile.key != "general" else False)
+    )
+    raw_include_boundaries = getattr(args, "include_boundaries", None)
+    include_boundaries = (
+        bool(raw_include_boundaries) if raw_include_boundaries is not None else None
+    )
     cfg = FrameSelectionConfig(
-        task=str(getattr(args, "task", None) or "general"),
-        algo=str(args.algo or "kmeans"),
-        num_frames=int(args.num_frames),
-        feature_backend=str(getattr(args, "features", None) or "auto"),
+        task=profile.key,
+        algo=algo,
+        num_frames=num_frames,
+        feature_backend=feature_backend,
         backend_params=backend_params,
         extract_images=extract_images,
         output_dir=args.output,
@@ -764,12 +788,10 @@ def _cmd_extract_frames(args: argparse.Namespace) -> int:
             int(raw_max_candidates) if raw_max_candidates is not None else 600
         ),
         min_frame_gap=int(min_gap) if min_gap is not None else None,
-        exclude_labeled=bool(getattr(args, "exclude_labeled", False)),
-        seed_from_labeled=bool(getattr(args, "exclude_labeled", False)),
+        exclude_labeled=exclude_labeled,
+        seed_from_labeled=exclude_labeled,
         filter_blur=not bool(getattr(args, "no_filter_blur", False)),
-        include_boundaries=(
-            True if bool(getattr(args, "include_boundaries", False)) else None
-        ),
+        include_boundaries=include_boundaries,
         query_text=getattr(args, "query_text", None),
         embedding_index_path=getattr(args, "embedding_index", None),
         seed=int(args.seed),

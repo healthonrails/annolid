@@ -64,8 +64,15 @@ def get_video_fps(
 ) -> float | None:
     """Return FPS using ffprobe when available, falling back to OpenCV."""
     try:
+        from annolid.core.media.audio import _resolve_ffprobe_binary
+
+        ffprobe_bin = _resolve_ffprobe_binary() or "ffprobe"
+    except Exception:
+        ffprobe_bin = "ffprobe"
+    safe_video_path = str(Path(video_path).expanduser().resolve())
+    try:
         cmd = [
-            "ffprobe",
+            ffprobe_bin,
             "-v",
             "error",
             "-select_streams",
@@ -74,23 +81,34 @@ def get_video_fps(
             "stream=r_frame_rate",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-            video_path,
+            safe_video_path,
         ]
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        run_kwargs: dict[str, object] = {
+            "capture_output": True,
+            "text": True,
+            "stdin": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = 0x08000000
+        result = subprocess.run(cmd, timeout=timeout, check=False, **run_kwargs)
         if result.returncode == 0:
             rate_str = result.stdout.strip()
+            parsed_fps: float | None = None
             if "/" in rate_str:
-                num, denom = map(int, rate_str.split("/"))
+                num, denom = map(int, rate_str.split("/", 1))
                 if denom != 0:
-                    return round(num / denom, 2)
-            elif rate_str.replace(".", "", 1).isdigit():
-                return round(float(rate_str), 2)
+                    parsed_fps = num / denom
+            else:
+                try:
+                    parsed_fps = float(rate_str)
+                except ValueError:
+                    parsed_fps = None
+            if (
+                parsed_fps is not None
+                and math.isfinite(parsed_fps)
+                and parsed_fps > 0.0
+            ):
+                return round(parsed_fps, 2)
         else:
             logger.warning(
                 "ffprobe returned a non-zero exit code while reading FPS for %s: %s",
@@ -133,8 +151,15 @@ def get_keyframe_timestamps(
     timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
 ) -> List[float]:
     """Return keyframe timestamps (seconds) via ffprobe; empty list when unavailable."""
+    try:
+        from annolid.core.media.audio import _resolve_ffprobe_binary
+
+        ffprobe_bin = _resolve_ffprobe_binary() or "ffprobe"
+    except Exception:
+        ffprobe_bin = "ffprobe"
+    safe_video_path = str(Path(video_path).expanduser().resolve())
     cmd = [
-        "ffprobe",
+        ffprobe_bin,
         "-v",
         "error",
         "-select_streams",
@@ -143,20 +168,21 @@ def get_keyframe_timestamps(
         "nokey",
         "-show_frames",
         "-show_entries",
-        "frame=pkt_pts_time",
+        "frame=best_effort_timestamp_time,pts_time,pkt_pts_time",
         "-of",
         "csv=p=0",
-        video_path,
+        safe_video_path,
     ]
+    run_kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = 0x08000000
 
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        result = subprocess.run(cmd, timeout=timeout, check=False, **run_kwargs)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
 
@@ -173,13 +199,19 @@ def get_keyframe_timestamps(
         value = line.strip()
         if not value:
             continue
-        if "," in value:
-            value = value.split(",")[-1]
-        try:
-            ts = float(value)
-        except ValueError:
-            continue
-        if ts >= 0:
+        ts: float | None = None
+        for token in value.split(","):
+            tok = token.strip()
+            if not tok or tok.upper() == "N/A":
+                continue
+            try:
+                cand = float(tok)
+            except ValueError:
+                continue
+            if math.isfinite(cand) and cand >= 0.0:
+                ts = cand
+                break
+        if ts is not None:
             timestamps.append(ts)
     return timestamps
 
@@ -419,18 +451,21 @@ def resolve_segment_frame_bounds(
     max_index = max(0, int(total_frames) - 1)
     if start_frame is not None or end_frame is not None:
         start_idx = int(start_frame or 0)
-        end_idx = int(end_frame if end_frame is not None else max_index)
+        if end_frame is None or int(end_frame) < 0:
+            end_idx = max_index
+        else:
+            end_idx = int(end_frame)
     elif start_sec is not None or end_sec is not None:
-        effective_fps = float(fps or 0.0)
-        if effective_fps <= 0:
-            effective_fps = 30.0
-        start_idx = int(round(float(start_sec or 0.0) * effective_fps))
-        end_idx = int(
-            round(
-                float(end_sec if end_sec is not None else (max_index / effective_fps))
-                * effective_fps
-            )
-        )
+        raw_fps = float(fps or 0.0)
+        effective_fps = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0.0) else 30.0
+        s_val = float(start_sec) if start_sec is not None else 0.0
+        if not math.isfinite(s_val):
+            raise ValueError(f"start_sec must be finite, got {start_sec!r}.")
+        e_val = float(end_sec) if end_sec is not None else (max_index / effective_fps)
+        if not math.isfinite(e_val):
+            raise ValueError(f"end_sec must be finite, got {end_sec!r}.")
+        start_idx = int(round(s_val * effective_fps))
+        end_idx = int(round(e_val * effective_fps))
     else:
         start_idx, end_idx = 0, max_index
 
@@ -660,12 +695,26 @@ def build_segment_frame_grid(
 
 
 def save_rgb_image(image: np.ndarray, output_path: str | Path) -> Path:
-    """Save an RGB image using OpenCV while preserving caller-visible paths."""
+    """Atomically save an RGB image using OpenCV while preserving caller-visible paths."""
+    import tempfile
+
     out_path = Path(output_path).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-    if not cv2.imwrite(str(out_path), image_bgr):
-        raise RuntimeError(f"Failed to save image: {out_path}")
+    suffix = out_path.suffix or ".png"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.stem}.",
+        suffix=f".tmp{suffix}",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if not cv2.imwrite(str(tmp_path), image_bgr):
+            raise RuntimeError(f"Failed to save image: {out_path}")
+        os.replace(tmp_path, out_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return out_path
 
 
@@ -1190,36 +1239,52 @@ class CV2Video:
             raise FileNotFoundError(f"Video file not found: {self.video_file}")
         self.cap = cv2.VideoCapture(str(self.video_file))
         if not self.cap.isOpened():
+            self.cap.release()
             raise RuntimeError(f"Unable to open video: {self.video_file}")
 
         self._lock = threading.RLock()
         self._released = False
-        raw_frame_count = self.cap.get(cv2.CAP_PROP_FRAME_COUNT)
         try:
-            parsed_count = int(raw_frame_count) if raw_frame_count is not None else 0
-        except (TypeError, ValueError, OverflowError):
-            parsed_count = 0
-        self._frame_count = max(0, parsed_count)
-        self.frame_count = int(self._frame_count)
-        self._fps: Optional[float] = None
-        self.current_frame_timestamp_msec: Optional[float] = None
-        self.current_frame_timestamp: Optional[float] = None
-        self._last_frame_index: Optional[int] = None
-        self._next_frame_index: Optional[int] = 0
-        resolved_grab_skip = (
-            _default_max_forward_grab_skip()
-            if max_forward_grab_skip is None
-            else max(0, int(max_forward_grab_skip))
-        )
-        self._max_forward_grab_skip = resolved_grab_skip
-        self._grab_skip_disabled = resolved_grab_skip <= 0
-        self._cache_first_frame = bool(cache_first_frame)
-        self._first_frame = None
-        self._first_frame_timestamp_msec: Optional[float] = None
-        width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        self._width: Optional[int] = width if width > 0 else None
-        self._height: Optional[int] = height if height > 0 else None
+            raw_frame_count = self.cap.get(cv2.CAP_PROP_FRAME_COUNT)
+            try:
+                fc_f = float(raw_frame_count) if raw_frame_count is not None else 0.0
+                parsed_count = int(fc_f) if math.isfinite(fc_f) else 0
+            except (TypeError, ValueError, OverflowError):
+                parsed_count = 0
+            self._frame_count = max(0, parsed_count)
+            self.frame_count = int(self._frame_count)
+            self._fps: Optional[float] = None
+            self.current_frame_timestamp_msec: Optional[float] = None
+            self.current_frame_timestamp: Optional[float] = None
+            self._last_frame_index: Optional[int] = None
+            self._next_frame_index: Optional[int] = 0
+            resolved_grab_skip = (
+                _default_max_forward_grab_skip()
+                if max_forward_grab_skip is None
+                else max(0, int(max_forward_grab_skip))
+            )
+            self._max_forward_grab_skip = resolved_grab_skip
+            self._grab_skip_disabled = resolved_grab_skip <= 0
+            self._cache_first_frame = bool(cache_first_frame)
+            self._first_frame = None
+            self._first_frame_timestamp_msec: Optional[float] = None
+            raw_w = self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+            raw_h = self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+            try:
+                wf = float(raw_w) if raw_w is not None else 0.0
+                width = int(wf) if math.isfinite(wf) else 0
+            except (TypeError, ValueError, OverflowError):
+                width = 0
+            try:
+                hf = float(raw_h) if raw_h is not None else 0.0
+                height = int(hf) if math.isfinite(hf) else 0
+            except (TypeError, ValueError, OverflowError):
+                height = 0
+            self._width: Optional[int] = width if width > 0 else None
+            self._height: Optional[int] = height if height > 0 else None
+        except Exception:
+            self.cap.release()
+            raise
         self._mp4_keyframe_info = inspect_mp4_keyframe_index(self.video_file)
         self._cfr_keyframe_indices: Optional[tuple[int, ...]] = None
         if (
@@ -1391,7 +1456,14 @@ class CV2Video:
             self.current_frame_timestamp_msec = ts_val
             self.current_frame_timestamp = ts_val
 
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            if frame_bgr.ndim == 2:
+                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2RGB)
+            elif frame_bgr.ndim == 3 and frame_bgr.shape[2] == 4:
+                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGRA2RGB)
+            elif frame_bgr.ndim == 3 and frame_bgr.shape[2] == 1:
+                frame_rgb = cv2.cvtColor(frame_bgr[:, :, 0], cv2.COLOR_GRAY2RGB)
+            else:
+                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
             decode_elapsed_ms = (time.perf_counter() - decode_started_ts) * 1000.0
             if decode_elapsed_ms >= _SLOW_SEEK_LOG_THRESHOLD_MS:
                 now_ts = time.perf_counter()

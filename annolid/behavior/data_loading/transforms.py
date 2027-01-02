@@ -27,11 +27,14 @@ class ResizeCenterCropNormalize(transforms.Compose):
     """
 
     def __init__(self, size: int = IMG_SIZE):
+        target_size = int(size)
+        if target_size <= 0:
+            raise ValueError(f"size must be a positive integer, got {size!r}.")
         super().__init__(
             [
                 # Resize with a buffer for better quality
-                transforms.Resize(int(size * 1.14)),
-                transforms.CenterCrop(size),
+                transforms.Resize(max(target_size, int(round(target_size * 1.14)))),
+                transforms.CenterCrop(target_size),
                 transforms.Normalize(
                     mean=list(IMAGENET_MEAN), std=list(IMAGENET_STD)
                 ),  # ImageNet normalization
