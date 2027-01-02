@@ -914,9 +914,17 @@ class Labelme2YoloPoseMixin:
             if shape_type != "point":
                 continue
             points = shape.get("points") or []
-            if not points:
+            if (
+                not isinstance(points, (list, tuple))
+                or not points
+                or not isinstance(points[0], (list, tuple))
+                or len(points[0]) < 2
+            ):
                 continue
-            x, y = float(points[0][0]), float(points[0][1])
+            try:
+                x, y = float(points[0][0]), float(points[0][1])
+            except (TypeError, ValueError):
+                continue
             if not (math.isfinite(x) and math.isfinite(y)):
                 continue
 
@@ -1080,14 +1088,19 @@ class Labelme2YoloPoseMixin:
                 kp_map = data.get("keypoints")
                 if isinstance(kp_map, dict):
                     for kp_lbl, kp_info in kp_map.items():
-                        if isinstance(kp_info, dict):
-                            assigned_scaled[inst_key].append(
-                                (
-                                    str(kp_lbl),
-                                    (float(kp_info["x"]) - off_x) * r_scale,
-                                    (float(kp_info["y"]) - off_y) * r_scale,
-                                )
+                        if not isinstance(kp_info, dict):
+                            continue
+                        if int(
+                            kp_info.get("visibility", int(KeypointVisibility.VISIBLE))
+                        ) == int(KeypointVisibility.MISSING):
+                            continue
+                        assigned_scaled[inst_key].append(
+                            (
+                                str(kp_lbl),
+                                (float(kp_info["x"]) - off_x) * r_scale,
+                                (float(kp_info["y"]) - off_y) * r_scale,
                             )
+                        )
             candidates_for_solver = [
                 OverlappingPointCandidate(
                     index=idx,
@@ -1149,8 +1162,6 @@ class Labelme2YoloPoseMixin:
                     )
                 for label, kp in data["keypoints"].items():
                     merged["keypoints"][label] = kp
-            if merged["bounds"] is None:
-                merged["bounds"] = (0.0, 0.0, 0.0, 0.0)
             instances = {target_label: merged}
 
         return {label: data for label, data in instances.items() if data["keypoints"]}

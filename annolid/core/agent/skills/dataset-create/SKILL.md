@@ -19,7 +19,7 @@ Prefer Annolid's typed dataset tools over raw shell commands:
 2. **`annolid_dataset_prepare(dataset_folder, mode, allow_mutation=true, ...)`**
    - Supported `mode` values:
      - `labelme_spec`: build `labelme_spec.yaml` + train/val/test splits (`val_size`, `test_size`, `seed`, `keypoint_names`, `kpt_dims`, `include_empty`).
-     - `yolo_from_labelme`: index LabelMe pairs and export YOLO `images/`, `labels/`, `data.yaml` (`task`: `"auto"|"pose"|"segmentation"`, `dataset_name`, `output_dir`, `val_size`, `test_size`).
+     - `yolo_from_labelme`: index LabelMe pairs and export YOLO `images/`, `labels/`, `data.yaml` (`task`: `"auto"|"detect"|"pose"|"segmentation"`, `dataset_name`, `output_dir`, `val_size`, `test_size`).
      - `coco_spec`: infer and write `coco_spec.yaml`.
      - `coco_to_yolo`: materialize COCO pose/seg/detect dataset into YOLO format.
      - `deeplabcut_import`: import DeepLabCut `labeled-data` CSV/H5 into LabelMe + optional `pose_schema.json` and Annolid index (`instance_label`, `write_pose_schema`, `pose_schema_preset`, `write_index`).

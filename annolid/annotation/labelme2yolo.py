@@ -319,9 +319,14 @@ class Labelme2YOLO(Labelme2YoloPoseMixin, Labelme2YoloIOMixin):
                     continue
                 if frame_num in disk_frames:
                     continue
-                rec = store_records[fno]
-                if not isinstance(rec, dict) or "shapes" not in rec:
+                raw_rec = store_records[fno]
+                if not isinstance(raw_rec, dict) or "shapes" not in raw_rec:
                     continue
+                from annolid.utils.annotation_store_codec import (
+                    _record_to_labelme_payload,
+                )
+
+                rec = _record_to_labelme_payload(raw_rec)
                 synthetic_json = store_dir / f"{prefix}_{frame_num:09d}.json"
                 image_path = self._resolve_image_path(rec, json_path=synthetic_json)
                 if not image_path and not rec.get("imageData"):
@@ -436,7 +441,9 @@ class Labelme2YOLO(Labelme2YoloPoseMixin, Labelme2YoloIOMixin):
                         self._update_keypoint_order(inst_data["keypoints"].keys())
                         cls_lbl = inst_data.get("class_label") or inst_lbl
                         if cls_lbl and cls_lbl not in self.label_to_id_dict:
-                            self.label_to_id_dict[cls_lbl] = len(self.label_to_id_dict)
+                            self.label_to_id_dict[cls_lbl] = (
+                                max(self.label_to_id_dict.values(), default=-1) + 1
+                            )
 
         # Create the train and validation directories if they don't exist already
         self.create_yolo_dataset_dirs()
@@ -466,11 +473,9 @@ class Labelme2YOLO(Labelme2YoloPoseMixin, Labelme2YoloIOMixin):
             image_height, image_width = 0, 0
         if (image_height <= 0 or image_width <= 0) and img_path:
             try:
-                from PIL import Image, ImageOps
+                from annolid.datasets._utils import probe_image_size
 
-                with Image.open(img_path) as im:
-                    im_t = ImageOps.exif_transpose(im)
-                    image_width, image_height = im_t.size
+                image_width, image_height = probe_image_size(img_path)
             except (OSError, ValueError) as exc:
                 logger.debug("Could not inspect image size for %s: %s", img_path, exc)
         if image_height <= 0 or image_width <= 0:
@@ -504,7 +509,9 @@ class Labelme2YOLO(Labelme2YoloPoseMixin, Labelme2YoloIOMixin):
             for instance_label, data in pose_instances.items():
                 class_label = data.get("class_label") or instance_label
                 if class_label and class_label not in self.label_to_id_dict:
-                    self.label_to_id_dict[class_label] = len(self.label_to_id_dict)
+                    self.label_to_id_dict[class_label] = (
+                        max(self.label_to_id_dict.values(), default=-1) + 1
+                    )
                 label_id = self.label_to_id_dict.get(class_label or default_label, 0)
                 bounds = data.get("bounds")
                 if bounds is None:
@@ -590,6 +597,17 @@ class Labelme2YOLO(Labelme2YoloPoseMixin, Labelme2YoloIOMixin):
             if self.export_level == "instances" and is_part:
                 continue
             if self.export_level == "parts" and not is_part:
+                continue
+            raw_lbl = (
+                self._clean_label(extract_body_part_label(shape) or shape.get("label"))
+                if is_part
+                else self._clean_label(shape.get("label"))
+            )
+            if (
+                not raw_lbl
+                or raw_lbl.lower() in {"__ignore__", "_background_"}
+                or (self.label_to_id_dict and raw_lbl not in self.label_to_id_dict)
+            ):
                 continue
             if shape_type == "circle":
                 raw_pts = shape.get("points") or []

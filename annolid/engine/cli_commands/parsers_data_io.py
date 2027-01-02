@@ -134,9 +134,42 @@ def _register_dataset_collection_subparsers(
     )
     yolo_p.add_argument(
         "--task",
-        choices=("auto", "segmentation", "pose"),
+        choices=("auto", "detect", "segmentation", "pose"),
         default="auto",
         help="How to handle mixed polygon+point annotations (default: auto).",
+    )
+    yolo_p.add_argument(
+        "--kpt-dims",
+        type=int,
+        choices=(2, 3),
+        default=3,
+        help="Keypoint dimensions for pose datasets: 3 includes visibility, 2 omits it (default: 3).",
+    )
+    yolo_p.add_argument(
+        "--no-visibility",
+        action="store_true",
+        help="Alias for --kpt-dims 2 (omit visibility flags from YOLO pose labels).",
+    )
+    yolo_p.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for canonical keypoint ordering.",
+    )
+    yolo_p.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Random seed for deterministic train/val/test splitting (default: 0).",
+    )
+    yolo_p.add_argument(
+        "--group-by-source",
+        action="store_true",
+        help="Keep frames from the same source folder/session together across splits.",
+    )
+    yolo_p.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Refuse to overwrite an existing non-empty output dataset directory.",
     )
     yolo_p.add_argument(
         "--include-empty",

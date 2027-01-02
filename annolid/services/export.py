@@ -68,7 +68,12 @@ def export_labelme_to_yolo(
     )
     if stop_event is not None and stop_event.is_set():
         raise RuntimeError("LabelMe-to-YOLO export was cancelled.")
-    dataset_root = converter._dataset_output_dir()
+    if callable(getattr(converter, "_dataset_output_dir", None)):
+        dataset_root = Path(converter._dataset_output_dir())
+    elif out_arg is not None:
+        dataset_root = out_arg
+    else:
+        dataset_root = src / (str(yolo_dataset_name or "YOLO_dataset"))
     data_yaml = dataset_root / "data.yaml"
     if not data_yaml.is_file():
         raise RuntimeError(

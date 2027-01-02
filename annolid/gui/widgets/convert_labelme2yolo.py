@@ -27,7 +27,7 @@ from annolid.annotation.pose_schema import find_pose_schema_in_dir
 from annolid.gui.qt_threads import (
     anchor_thread,
     configure_worker_thread_stack,
-    retire_thread,
+    retire_worker_thread,
 )
 from annolid.gui.theme import semantic_color
 
@@ -74,6 +74,7 @@ class YOLOConverterWorker(QThread):
         self.seed = int(seed)
         self.group_by_source = bool(group_by_source)
         self.had_error: bool = False
+        self.was_cancelled: bool = False
         self._stop_event = threading.Event()
         self.result_yaml: Optional[Path] = None
 
@@ -87,33 +88,31 @@ class YOLOConverterWorker(QThread):
     def run(self):
         try:
             if self._is_cancelled():
+                self.was_cancelled = True
                 self.conversion_done.emit(False, "Conversion cancelled.")
                 return
             self.progress.emit(10)
             self.message.emit("Starting conversion...")
-            from annolid.annotation.labelme2yolo import Labelme2YOLO
+            from annolid.services.export import export_labelme_to_yolo
 
-            converter = Labelme2YOLO(
+            data_yaml = export_labelme_to_yolo(
                 self.json_dir,
+                output_dir=self.output_dir,
+                val_size=self.val_size,
+                test_size=self.test_size,
                 pose_schema_path=self.pose_schema_path,
                 include_visibility=self.include_visibility,
                 recursive=self.recursive,
                 export_level=self.export_level,
-                output_dir=self.output_dir,
-            )
-            converter.convert(
-                val_size=self.val_size,
-                test_size=self.test_size,
                 seed=self.seed,
                 group_by_source=self.group_by_source,
                 stop_event=self._stop_event,
             )
             if self._is_cancelled():
+                self.was_cancelled = True
                 self.conversion_done.emit(False, "Conversion cancelled.")
                 return
 
-            dataset_root = converter._dataset_output_dir()
-            data_yaml = dataset_root / "data.yaml"
             if not data_yaml.is_file():
                 raise RuntimeError(
                     "No valid LabelMe annotations with images were found to convert "
@@ -128,6 +127,7 @@ class YOLOConverterWorker(QThread):
         except Exception as e:
             self.had_error = True
             if self._is_cancelled():
+                self.was_cancelled = True
                 self.conversion_done.emit(False, "Conversion cancelled.")
                 return
             msg = str(e)
@@ -140,6 +140,7 @@ class YOLOConverterWidget(QDialog):
         super().__init__(parent)
         self.worker: Optional[YOLOConverterWorker] = None
         self._message_tone: str = "muted"
+        self._last_auto_pose_schema: str = ""
 
         # Layout
         self.setWindowTitle("LabelMe to YOLO Converter")
@@ -257,12 +258,19 @@ class YOLOConverterWidget(QDialog):
 
     def _auto_detect_pose_schema(self) -> None:
         json_dir = self.json_dir_input.text().strip()
-        if not json_dir or self.pose_schema_input.text().strip():
+        current_schema = self.pose_schema_input.text().strip()
+        if current_schema and current_schema != self._last_auto_pose_schema:
             return
-        if os.path.isdir(os.path.expanduser(json_dir)):
+        if json_dir and os.path.isdir(os.path.expanduser(json_dir)):
             found = find_pose_schema_in_dir(os.path.expanduser(json_dir))
             if found is not None:
-                self.pose_schema_input.setText(str(found))
+                new_val = str(found)
+                self._last_auto_pose_schema = new_val
+                self.pose_schema_input.setText(new_val)
+                return
+        if current_schema == self._last_auto_pose_schema:
+            self.pose_schema_input.clear()
+            self._last_auto_pose_schema = ""
 
     def select_json_directory(self):
         """Open a file dialog to select the directory containing JSON files."""
@@ -312,20 +320,16 @@ class YOLOConverterWidget(QDialog):
         self.worker = None
         if worker is None:
             return
-        for sig, slot in (
-            (worker.conversion_done, self._on_conversion_done),
-            (worker.progress, self.progress_bar.setValue),
-            (worker.message, self.message_label.setText),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "YOLO converter worker signal already disconnected",
-                    exc_info=True,
-                )
         worker.request_cancel()
-        retire_thread(worker, wait_ms=wait_ms)
+        retire_worker_thread(
+            worker,
+            wait_ms=wait_ms,
+            disconnect_pairs=(
+                (worker.conversion_done, self._on_conversion_done),
+                (worker.progress, self.progress_bar.setValue),
+                (worker.message, self.message_label.setText),
+            ),
+        )
 
     def run_conversion(self):
         """Validate inputs and run the LabelMe to YOLO conversion in a worker thread."""
@@ -417,11 +421,17 @@ class YOLOConverterWidget(QDialog):
         worker.start()
 
     def _on_conversion_done(self, success: bool, message: str) -> None:
+        worker = self.worker
+        was_cancelled = (
+            bool(getattr(worker, "was_cancelled", False))
+            if worker is not None
+            else (str(message or "").strip().lower() == "conversion cancelled.")
+        )
         self.worker = None
         self.cancel_button.setEnabled(False)
         if success:
             self.on_conversion_finished(message)
-        elif "cancelled" in str(message or "").lower():
+        elif was_cancelled:
             self.convert_button.setEnabled(True)
             self.progress_bar.setValue(0)
             self._apply_message_tone("muted")

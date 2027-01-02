@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from annolid.datasets._utils import sanitize_filename_component
 from annolid.datasets.polygon_utils import (
     list_polygons,
     load_annotation,
@@ -97,8 +98,10 @@ def save_group_dataset(
     group_label: str, sequences: Dict[str, Dict[str, object]], output_folder: Path
 ) -> None:
     """Persist each sequence dictionary as a .npy file following the CalMS21 naming convention."""
+    safe_group = sanitize_filename_component(group_label, fallback="group")
     for seq, sequence_data in sequences.items():
-        file_name = f"calms21_{group_label}_{seq}.npy"
+        safe_seq = sanitize_filename_component(seq, fallback="sequence")
+        file_name = f"calms21_{safe_group}_{safe_seq}.npy"
         output_path = output_folder / file_name
         np.save(output_path, {group_label: {seq: sequence_data}}, allow_pickle=True)
         logger.info(

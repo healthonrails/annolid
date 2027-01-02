@@ -74,6 +74,8 @@ class VideoFrameDataset(IterableDataset):
             (frame_width, frame_height),
         )
         try:
+            if callable(getattr(writer, "isOpened", None)) and not writer.isOpened():
+                raise RuntimeError(f"Unable to open VideoWriter for output: {out_path}")
             if frames is not None:
                 for frame in frames:
                     if frame is not None:
@@ -107,32 +109,54 @@ class VideoFrameDataset(IterableDataset):
         return frame
 
     def __iter__(self) -> Iterator[tuple[Any, Any]]:
-        cap = self.cap
+        worker_info = torch.utils.data.get_worker_info()
+        local_cap: cv2.VideoCapture | None = None
+        if worker_info is not None:
+            local_cap = cv2.VideoCapture(self.video_file)
+            cap = local_cap
+        else:
+            cap = self.cap
         if cap is None or not cap.isOpened():
+            if local_cap is not None:
+                local_cap.release()
             return
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        ret, raw_old_frame = cap.read()
-        if not ret or raw_old_frame is None:
-            return
-        old_frame = self._prepare_frame(raw_old_frame)
+        try:
+            num_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            max_pairs = num_frames - 1 if num_frames > 0 else None
+            start_pair = 0
+            end_pair = max_pairs
+            if worker_info is not None and max_pairs is not None and max_pairs > 0:
+                per_worker = (
+                    max_pairs + worker_info.num_workers - 1
+                ) // worker_info.num_workers
+                start_pair = worker_info.id * per_worker
+                end_pair = min(max_pairs, start_pair + per_worker)
+                if start_pair >= end_pair:
+                    return
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_pair)
+            ret, raw_old_frame = cap.read()
+            if not ret or raw_old_frame is None:
+                return
+            old_frame = self._prepare_frame(raw_old_frame)
 
-        num_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        max_pairs = num_frames - 1 if num_frames > 0 else None
-        emitted = 0
-        while max_pairs is None or emitted < max_pairs:
-            ret, raw_frame = cap.read()
-            if not ret or raw_frame is None:
-                break
-            frame = self._prepare_frame(raw_frame)
-            if self.transform:
-                x = self.transform(old_frame)
-                y = self.transform(frame)
-            else:
-                x = old_frame
-                y = frame
-            old_frame = frame.copy()
-            emitted += 1
-            yield x, y
+            emitted = start_pair
+            while end_pair is None or emitted < end_pair:
+                ret, raw_frame = cap.read()
+                if not ret or raw_frame is None:
+                    break
+                frame = self._prepare_frame(raw_frame)
+                if self.transform:
+                    x = self.transform(old_frame)
+                    y = self.transform(frame)
+                else:
+                    x = old_frame
+                    y = frame
+                old_frame = frame.copy()
+                emitted += 1
+                yield x, y
+        finally:
+            if local_cap is not None:
+                local_cap.release()
 
     def close(self) -> None:
         cap = getattr(self, "cap", None)
@@ -166,8 +190,7 @@ def moving_fixed_frame_generator(
     with VideoFrameDataset(video_file, device=resolved_device) as video_dataset:
         loader = DataLoader(video_dataset, batch_size=1)
         for moving, fixed in loader:
-            # Generate the moving images and convert them to tensors.
-            moving_image, input_fixed = moving.unsqueeze(0), fixed.unsqueeze(0)
-            input_moving = moving_image.to(resolved_device).float()
-            input_fixed = input_fixed.to(resolved_device).float()
+            # DataLoader(batch_size=1) already adds the batch dimension (1, H, W, C).
+            input_moving = moving.to(resolved_device).float()
+            input_fixed = fixed.to(resolved_device).float()
             yield input_moving, input_fixed

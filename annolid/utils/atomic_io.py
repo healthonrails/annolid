@@ -205,6 +205,7 @@ def atomic_write_json(
     sort_keys: bool = False,
     separators: Optional[Tuple[str, str]] = None,
     default: Optional[Callable[[Any], Any]] = None,
+    allow_nan: bool = True,
     encoding: str = "utf-8",
     mode: Optional[int] = None,
     trailing_newline: bool = False,
@@ -216,6 +217,7 @@ def atomic_write_json(
         ensure_ascii=ensure_ascii,
         sort_keys=sort_keys,
         separators=separators,
+        allow_nan=allow_nan,
         default=_json_scalar_default if default is None else default,
     )
     if trailing_newline:
@@ -254,6 +256,7 @@ def atomic_write_private_json(
     sort_keys: bool = False,
     separators: Optional[Tuple[str, str]] = None,
     default: Optional[Callable[[Any], Any]] = None,
+    allow_nan: bool = True,
     encoding: str = "utf-8",
     trailing_newline: bool = False,
     file_mode: int = 0o600,
@@ -266,6 +269,7 @@ def atomic_write_private_json(
         ensure_ascii=ensure_ascii,
         sort_keys=sort_keys,
         separators=separators,
+        allow_nan=allow_nan,
         default=_json_scalar_default if default is None else default,
     )
     if trailing_newline:
@@ -336,7 +340,9 @@ def atomic_write_dataframe_csv(
                 pass
 
 
-def atomic_save_pil_image(image: Any, dest: Union[str, Path]) -> Path:
+def atomic_save_pil_image(
+    image: Any, dest: Union[str, Path], **save_kwargs: Any
+) -> Path:
     """Atomically save a Pillow image to ``dest`` via a sibling temp file."""
     target = Path(dest)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -345,7 +351,7 @@ def atomic_save_pil_image(image: Any, dest: Union[str, Path]) -> Path:
         f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp{suffix}"
     )
     try:
-        image.save(tmp_path)
+        image.save(tmp_path, **save_kwargs)
         os.replace(tmp_path, target)
     except Exception:
         try:

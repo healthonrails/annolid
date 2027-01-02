@@ -1,88 +1,94 @@
-import os
-import glob
-import shutil
+from __future__ import annotations
+
 from pathlib import Path
-from PIL import Image
+from typing import Optional
+
+from PIL import Image, ImageOps
+
+from annolid.datasets._utils import probe_image_size, sanitize_filename_component
+from annolid.datasets.labelme_collection import IMAGE_EXTENSIONS
+from annolid.utils.atomic_io import atomic_save_pil_image, install_file
 
 
-def detect_resolution(image_path):
-    """
-    Detects the resolution of the given image.
-
-    Args:
-        image_path (str): Path to the image file.
-
-    Returns:
-        str: Resolution in the format '{height}p'.
-    """
-    with Image.open(image_path) as img:
-        width, height = img.size
+def detect_resolution(image_path: str | Path) -> str:
+    """Detect the EXIF-oriented resolution of *image_path* as ``'{height}p'``."""
+    _width, height = probe_image_size(image_path)
     return f"{height}p"
 
 
-def convert_to_davis_format(input_folder, output_folder):
-    """
-    Converts video frames and their corresponding masks from a custom format to the DAVIS format.
+def _find_source_image_for_mask(video_folder: Path, mask_path: Path) -> Optional[Path]:
+    stem = mask_path.stem.removesuffix("_mask")
+    for ext in (mask_path.suffix, *IMAGE_EXTENSIONS):
+        candidate = video_folder / f"{stem}{ext}"
+        if candidate.is_file():
+            return candidate
+        upper_cand = video_folder / f"{stem}{ext.upper()}"
+        if upper_cand != candidate and upper_cand.is_file():
+            return upper_cand
+    return None
 
-    The custom format assumes video frames and masks are stored in separate subfolders,
-    with masks having filenames ending in '_mask.png'.
 
-    Args:
-        input_folder (str): Path to the input folder containing video subfolders.
-        output_folder (str): Path to the output folder where the DAVIS formatted data will be saved.
-    """
-    # Find all video subfolders in the input folder
-    video_folders = [f for f in Path(input_folder).iterdir() if f.is_dir()]
+def convert_to_davis_format(
+    input_folder: str | Path, output_folder: str | Path
+) -> None:
+    """Convert video frames and ``*_mask.png`` masks to DAVIS format."""
+    input_root = Path(input_folder).expanduser().resolve()
+    output_root = Path(output_folder).expanduser().resolve()
+
+    video_folders = sorted(
+        (
+            f
+            for f in input_root.iterdir()
+            if f.is_dir()
+            and f.resolve() != output_root
+            and output_root not in f.resolve().parents
+        ),
+        key=lambda p: p.name.lower(),
+    )
 
     for video_folder in video_folders:
-        # Get all mask files in the current video folder
-        mask_files = glob.glob(os.path.join(video_folder, "*_mask.png"))
-        for mask_file in mask_files:
-            mask_path = Path(mask_file)
-            img_file_name = f"{mask_path.stem.removesuffix('_mask')}{mask_path.suffix}"
+        mask_files = sorted(video_folder.glob("*_mask.png"))
+        video_name = sanitize_filename_component(video_folder.name, fallback="video")
+        used_frame_names: set[str] = set()
 
-            # Detect resolution from the image file
-            img_path = os.path.join(video_folder, img_file_name)
-            resolution = detect_resolution(img_path)
+        for mask_path in mask_files:
+            src_image_path = _find_source_image_for_mask(video_folder, mask_path)
+            if src_image_path is None:
+                continue
 
-            # Define paths for the DAVIS structure using pathlib
-            jpeg_images_folder = Path(output_folder) / "JPEGImages" / resolution
-            annotations_folder = Path(output_folder) / "Annotations" / resolution
+            with Image.open(src_image_path) as raw_img:
+                img_format = raw_img.format
+                img_t = ImageOps.exif_transpose(raw_img)
+                resolution = f"{img_t.size[1]}p"
+                jpeg_images_folder = output_root / "JPEGImages" / resolution
+                annotations_folder = output_root / "Annotations" / resolution
 
-            # Create directories if they don't exist
-            jpeg_images_folder.mkdir(parents=True, exist_ok=True)
-            annotations_folder.mkdir(parents=True, exist_ok=True)
+                base_name = src_image_path.stem
+                raw_frame = base_name.rsplit("_", 1)[-1]
+                frame_number = sanitize_filename_component(
+                    raw_frame if raw_frame.isdigit() else base_name,
+                    fallback=base_name,
+                )
+                if frame_number in used_frame_names:
+                    frame_number = sanitize_filename_component(
+                        base_name, fallback=f"frame_{len(used_frame_names)}"
+                    )
+                used_frame_names.add(frame_number)
 
-            # Extract the base name without extension
-            base_name = Path(img_file_name).stem
+                video_jpeg_folder = jpeg_images_folder / video_name
+                video_annotation_folder = annotations_folder / video_name
+                video_jpeg_folder.mkdir(parents=True, exist_ok=True)
+                video_annotation_folder.mkdir(parents=True, exist_ok=True)
 
-            # Extract the video_name (folder name)
-            video_name = video_folder.name
+                dst_image_path = video_jpeg_folder / f"{frame_number}.jpg"
+                dst_mask_path = video_annotation_folder / f"{frame_number}.png"
 
-            # Extract the frame number (everything after the last underscore)
-            frame_number = base_name.rsplit("_", 1)[-1]
-
-            # Create directories for the video sequence
-            video_jpeg_folder = jpeg_images_folder / video_name
-            video_annotation_folder = annotations_folder / video_name
-            video_jpeg_folder.mkdir(exist_ok=True)
-            video_annotation_folder.mkdir(exist_ok=True)
-
-            # Define source and destination paths using pathlib
-            src_image_path = Path(img_path)
-            dst_image_path = video_jpeg_folder / f"{frame_number}.jpg"
-
-            src_mask_path = Path(mask_file)
-            dst_mask_path = video_annotation_folder / f"{frame_number}.png"
-
-            # Re-encode non-JPEG frames to real JPEG bytes and copy mask to destination.
-            with Image.open(src_image_path) as img:
-                if img.format == "JPEG":
-                    shutil.copy2(src_image_path, dst_image_path)
+                if img_format == "JPEG" and img_t is raw_img:
+                    install_file(src_image_path, dst_image_path, mode="copy")
                 else:
-                    rgb_img = img.convert("RGB") if img.mode != "RGB" else img
-                    rgb_img.save(dst_image_path, format="JPEG", quality=95)
-            shutil.copy2(src_mask_path, dst_mask_path)
+                    rgb_img = img_t.convert("RGB") if img_t.mode != "RGB" else img_t
+                    atomic_save_pil_image(rgb_img, dst_image_path)
+            install_file(mask_path, dst_mask_path, mode="copy")
 
     print(f"Conversion to DAVIS format completed in {output_folder}")
 

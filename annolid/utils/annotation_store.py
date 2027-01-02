@@ -1836,6 +1836,19 @@ class AnnotationStore:
         )
 
 
+def iter_annotation_stores_in_dir(
+    directory: Union[str, Path],
+    *,
+    recursive: bool = False,
+) -> list[Path]:
+    """Return sorted ``*_annotations.ndjson`` store files under *directory*."""
+    root = Path(directory)
+    if not root.is_dir():
+        return []
+    globber = root.rglob if recursive else root.glob
+    return sorted(p for p in globber(f"*{AnnotationStore.STORE_SUFFIX}") if p.is_file())
+
+
 def _virtual_json_path_for_store_frame(
     store_path: Path,
     frame_num: int,
@@ -2059,6 +2072,7 @@ __all__ = [
     "frame_number_from_raw_line",
     "install_labelme_json_store_hook",
     "is_legacy_frameless_raw_bytes",
+    "iter_annotation_stores_in_dir",
     "iter_dual_source_frame_paths",
     "iter_dual_source_frame_records",
     "iter_updated_ndjson_lines",

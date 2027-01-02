@@ -12,7 +12,9 @@ This module rewrites payloads so:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import logging
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Tuple
 
@@ -21,6 +23,25 @@ from annolid.utils.labelme_flags import (
     sanitize_labelme_flags_with_meta,
     sanitize_labelme_shape_dict,
 )
+
+logger = logging.getLogger(__name__)
+
+_IGNORED_DIR_NAMES = frozenset({".git", "__pycache__", "YOLO_dataset"})
+
+
+def _strict_equal(left: Any, right: Any) -> bool:
+    """Compare values with strict bool vs int/float distinction (``1 != True``)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_strict_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return False
+        return all(_strict_equal(a, b) for a, b in zip(left, right))
+    return bool(left == right)
 
 
 def is_labelme_payload(payload: Any) -> bool:
@@ -43,7 +64,7 @@ def sanitize_labelme_payload(payload: Any) -> Tuple[Dict[str, Any], bool]:
     sanitized: Dict[str, Any] = dict(payload)
 
     safe_flags, flags_meta = sanitize_labelme_flags_with_meta(sanitized.get("flags"))
-    if sanitized.get("flags") != safe_flags:
+    if not _strict_equal(sanitized.get("flags"), safe_flags):
         sanitized["flags"] = safe_flags
         changed = True
     if flags_meta:
@@ -51,7 +72,7 @@ def sanitize_labelme_payload(payload: Any) -> Tuple[Dict[str, Any], bool]:
         if isinstance(existing, dict):
             merged = dict(existing)
             merged.update(flags_meta)
-            if merged != existing:
+            if not _strict_equal(merged, existing):
                 sanitized["annolid_flags_meta"] = merged
                 changed = True
         else:
@@ -63,9 +84,9 @@ def sanitize_labelme_payload(payload: Any) -> Tuple[Dict[str, Any], bool]:
         sanitized_shapes = []
         for shape in shapes:
             if isinstance(shape, dict):
-                before = dict(shape)
-                after = sanitize_labelme_shape_dict(dict(shape))
-                if before != after:
+                before = copy.deepcopy(shape)
+                after = sanitize_labelme_shape_dict(copy.deepcopy(shape))
+                if not _strict_equal(before, after):
                     changed = True
                 sanitized_shapes.append(after)
             else:
@@ -77,12 +98,20 @@ def sanitize_labelme_payload(payload: Any) -> Tuple[Dict[str, Any], bool]:
 
 def _iter_json_files(root: Path, *, recursive: bool) -> Iterator[Path]:
     if root.is_file():
-        yield root
+        if not root.is_symlink():
+            yield root
         return
     pattern = "**/*.json" if recursive else "*.json"
-    for path in root.glob(pattern):
-        if path.is_file():
-            yield path
+    for path in sorted(root.glob(pattern)):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            rel_parts = set(path.relative_to(root).parts[:-1])
+        except ValueError:
+            rel_parts = set()
+        if rel_parts & _IGNORED_DIR_NAMES:
+            continue
+        yield path
 
 
 def sanitize_path(path: Path, *, recursive: bool = True) -> int:
@@ -94,7 +123,8 @@ def sanitize_path(path: Path, *, recursive: bool = True) -> int:
     for json_path in _iter_json_files(path, recursive=recursive):
         try:
             payload = json.loads(json_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.debug("Skipping unreadable JSON %s: %s", json_path, exc)
             continue
         if not is_labelme_payload(payload):
             continue

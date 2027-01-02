@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 import time
-from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from collections import Counter, OrderedDict, defaultdict
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from annolid.datasets.labelme_collection import iter_label_index_records
 from annolid.utils.annotation_store import load_labelme_json
+
+_MAX_STATS_CACHE_ENTRIES = 8192
+_JSON_STATS_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[bool, int, str, Dict[str, int], Dict[str, int], Dict[str, int]]]" = OrderedDict()
 
 
 def label_stats_snapshot_path(index_file: Path) -> Path:
@@ -67,6 +70,78 @@ def _recent_activity_rows(
     return rows
 
 
+def _canonicalize_index_path(raw: str, *, project_root: Path | None) -> Path:
+    path_obj = Path(raw).expanduser()
+    if not path_obj.is_absolute():
+        if project_root is not None:
+            path_obj = (Path(project_root).expanduser().resolve() / path_obj).resolve()
+        else:
+            path_obj = path_obj.resolve()
+    else:
+        try:
+            path_obj = path_obj.resolve()
+        except OSError:
+            pass
+    return path_obj
+
+
+def _summarize_labelme_file_cached(
+    path_obj: Path,
+    *,
+    is_negative_fn,
+) -> Tuple[bool, int, str, Dict[str, int], Dict[str, int], Dict[str, int]] | None:
+    cache_key: Tuple[str, int, int] | None = None
+    try:
+        st = path_obj.stat()
+        cache_key = (str(path_obj), int(st.st_mtime_ns), int(st.st_size))
+        cached = _JSON_STATS_CACHE.get(cache_key)
+        if cached is not None:
+            _JSON_STATS_CACHE.move_to_end(cache_key)
+            return cached
+    except OSError:
+        cache_key = None
+
+    try:
+        payload = load_labelme_json(path_obj)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    is_negative = bool(is_negative_fn(payload))
+    shapes_data = payload.get("shapes")
+    shapes = (
+        [s for s in shapes_data if isinstance(s, dict)]
+        if isinstance(shapes_data, list)
+        else []
+    )
+    file_annotator = _extract_annotator(payload)
+    lbl_counts: Dict[str, int] = {}
+    type_counts: Dict[str, int] = {}
+    ann_shape_counts: Dict[str, int] = {}
+    for shape in shapes:
+        label = str(shape.get("label") or "unknown").strip() or "unknown"
+        shape_type = str(shape.get("shape_type") or "unknown").strip() or "unknown"
+        shape_annotator = _extract_annotator(payload, shape=shape)
+        lbl_counts[label] = lbl_counts.get(label, 0) + 1
+        type_counts[shape_type] = type_counts.get(shape_type, 0) + 1
+        ann_shape_counts[shape_annotator] = ann_shape_counts.get(shape_annotator, 0) + 1
+
+    result = (
+        is_negative,
+        len(shapes),
+        file_annotator,
+        lbl_counts,
+        type_counts,
+        ann_shape_counts,
+    )
+    if cache_key is not None:
+        _JSON_STATS_CACHE[cache_key] = result
+        while len(_JSON_STATS_CACHE) > _MAX_STATS_CACHE_ENTRIES:
+            _JSON_STATS_CACHE.popitem(last=False)
+    return result
+
+
 def build_stats_from_label_index(
     *,
     index_file: Path,
@@ -74,11 +149,15 @@ def build_stats_from_label_index(
     now: datetime | None = None,
 ) -> Dict[str, object]:
     index_file = Path(index_file).expanduser().resolve()
-    current_dt = now or datetime.now()
-    today = current_dt.date()
+    if now is None:
+        today = datetime.now(timezone.utc).date()
+    elif now.tzinfo is not None:
+        today = now.astimezone(timezone.utc).date()
+    else:
+        today = now.date()
 
     record_counts_by_json: Dict[str, int] = defaultdict(int)
-    latest_record_by_json: Dict[str, Dict[str, object]] = {}
+    latest_record_by_json: Dict[str, Tuple[Path, Dict[str, object]]] = {}
     image_paths: set[str] = set()
     day_activity: Dict[date, int] = defaultdict(int)
     records_total = 0
@@ -89,12 +168,16 @@ def build_stats_from_label_index(
         if not isinstance(json_path, str) or not json_path:
             continue
 
-        record_counts_by_json[json_path] += 1
-        latest_record_by_json[json_path] = rec
+        resolved_json = _canonicalize_index_path(json_path, project_root=project_root)
+        canonical_key = str(resolved_json)
+        record_counts_by_json[canonical_key] += 1
+        latest_record_by_json[canonical_key] = (resolved_json, rec)
 
         image_path = rec.get("image_path")
         if isinstance(image_path, str) and image_path:
-            image_paths.add(image_path)
+            image_paths.add(
+                str(_canonicalize_index_path(image_path, project_root=project_root))
+            )
 
         indexed_day = _parse_date(rec.get("indexed_at"))
         if indexed_day is not None:
@@ -111,51 +194,40 @@ def build_stats_from_label_index(
 
     from annolid.annotation.negative_frames import is_negative_frame_payload
 
-    for json_path, rec in latest_record_by_json.items():
-        payload = None
-        path_obj = Path(json_path).expanduser()
-        if not path_obj.is_absolute():
-            if project_root is not None:
-                path_obj = (
-                    Path(project_root).expanduser().resolve() / path_obj
-                ).resolve()
-            else:
-                path_obj = path_obj.resolve()
-
-        try:
-            payload = load_labelme_json(path_obj)
-        except Exception:
-            payload = None
-
-        is_negative = False
-        shapes = None
-        if isinstance(payload, dict):
-            is_negative = is_negative_frame_payload(payload)
-            shapes_data = payload.get("shapes")
-            if isinstance(shapes_data, list):
-                shapes = [s for s in shapes_data if isinstance(s, dict)]
+    for _canonical_key, (path_obj, rec) in latest_record_by_json.items():
+        cached_summary = _summarize_labelme_file_cached(
+            path_obj, is_negative_fn=is_negative_frame_payload
+        )
+        if cached_summary is not None:
+            (
+                is_negative,
+                shape_count,
+                file_annotator,
+                lbl_counts,
+                type_counts,
+                ann_shape_counts,
+            ) = cached_summary
+            annotator_file_counter[file_annotator] += 1
+            label_counter.update(lbl_counts)
+            shape_type_counter.update(type_counts)
+            annotator_shape_counter.update(ann_shape_counts)
         else:
             is_negative = bool(rec.get("negative_frame") or rec.get("is_negative"))
-
-        if shapes is not None:
-            shape_count = len(shapes)
-            file_annotator = _extract_annotator(payload)
-            annotator_file_counter[file_annotator] += 1
-            for shape in shapes:
-                label = str(shape.get("label") or "unknown").strip() or "unknown"
-                shape_type = (
-                    str(shape.get("shape_type") or "unknown").strip() or "unknown"
-                )
-                shape_annotator = _extract_annotator(payload, shape=shape)
-                label_counter[label] += 1
-                shape_type_counter[shape_type] += 1
-                annotator_shape_counter[shape_annotator] += 1
-        else:
             shape_count = int(rec.get("shapes_count") or 0)
-            for label in rec.get("labels") or []:
-                token = str(label or "").strip()
-                if token:
-                    label_counter[token] += 1
+            persisted_counts = rec.get("label_counts")
+            if isinstance(persisted_counts, dict) and persisted_counts:
+                for label, cnt in persisted_counts.items():
+                    token = str(label or "").strip()
+                    if token:
+                        try:
+                            label_counter[token] += max(0, int(cnt))
+                        except (TypeError, ValueError):
+                            pass
+            else:
+                for label in rec.get("labels") or []:
+                    token = str(label or "").strip()
+                    if token:
+                        label_counter[token] += 1
             annotator_file_counter["unknown"] += 1
 
         if is_negative:
@@ -169,7 +241,9 @@ def build_stats_from_label_index(
     edited_files = sum(1 for n in record_counts_by_json.values() if n > 1)
 
     total_images = len(image_paths)
-    coverage = (labeled_files / total_images * 100.0) if total_images > 0 else 0.0
+    coverage = (
+        min(100.0, labeled_files / total_images * 100.0) if total_images > 0 else 0.0
+    )
 
     payload: Dict[str, object] = {
         "schema_version": 1,

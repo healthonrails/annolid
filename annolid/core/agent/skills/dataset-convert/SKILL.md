@@ -12,12 +12,12 @@ Use this skill when the user asks to convert annotation datasets between LabelMe
 
 When running inside Annolid Bot, prefer typed tools before raw scripts:
 
-1. Inspect first (read-only): `annolid_dataset_inspect(dataset_dir="...")`
+1. Inspect first (read-only): `annolid_dataset_inspect(dataset_folder="...")`
 2. Prepare/convert (mutating — set `allow_mutation=true`):
-   - `annolid_dataset_prepare(mode="yolo_from_labelme", source_dir="...", output_dir="...", task="seg"|"detect"|"pose", allow_mutation=true)`
-   - `annolid_dataset_prepare(mode="coco_to_yolo", source_dir="...", output_dir="...", allow_mutation=true)`
-   - `annolid_dataset_prepare(mode="deeplabcut_import", source_dir="...", output_dir="...", allow_mutation=true)`
-   - `annolid_dataset_prepare(mode="sleap_import", source_dir="...", output_dir="...", allow_mutation=true)`
+   - `annolid_dataset_prepare(mode="yolo_from_labelme", dataset_folder="...", output_dir="...", task="segmentation"|"detect"|"pose", allow_mutation=true)`
+   - `annolid_dataset_prepare(mode="coco_to_yolo", dataset_folder="...", output_dir="...", allow_mutation=true)`
+   - `annolid_dataset_prepare(mode="deeplabcut_import", dataset_folder="...", allow_mutation=true)`
+   - `annolid_dataset_prepare(mode="sleap_import", dataset_folder="...", output_dir="...", allow_mutation=true)`
 3. Pose CLI converters via `annolid_run` (or shell):
    - `annolid-run import-pose ...` / `annolid-run export-pose ...`
 
@@ -29,7 +29,7 @@ For standalone/scripted conversions between LabelMe, COCO, and YOLO pose, use th
 
 ### Supported script modes
 
-1. `labelme-to-coco`: LabelMe directory -> COCO train/valid JSON (`--mode instance|keypoints`).
+1. `labelme-to-coco`: LabelMe directory -> COCO train/valid JSON (`--mode segmentation|keypoints`).
 2. `coco-to-labelme`: COCO JSON (or annotations dir) -> LabelMe sidecar JSON next to images.
 3. `coco-spec-to-yolo`: COCO pose spec YAML -> YOLO pose dataset (`data.yaml`, `images/`, `labels/`).
 
@@ -68,6 +68,6 @@ python annolid/core/agent/skills/dataset-convert/scripts/convert_dataset.py \
 ## Notes
 
 - `labelme-to-coco` in `keypoints` mode requires `pycocotools`.
-- For `labelme-to-coco` in `instance` mode without a labels file, pass `--labels-file ""`.
+- For `labelme-to-coco` in `segmentation` mode without a labels file, `--labels-file` is optional and defaults to auto-discovering labels from the annotations.
 - For large datasets, prefer `--link-mode hardlink` (default) to avoid image copying.
 - Always return output paths and split/image/annotation summary counts after conversion.

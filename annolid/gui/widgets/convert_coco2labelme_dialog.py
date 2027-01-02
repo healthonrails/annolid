@@ -26,6 +26,7 @@ class ConvertCOCO2LabelMeDialog(QtWidgets.QDialog):
 
         self._start_dir = start_dir or str(Path.home())
         self._config: Optional[ConvertCOCO2LabelMeConfig] = None
+        self._last_auto_output_dir: str = ""
         self._build_ui()
         self._wire()
         self._update_state()
@@ -113,8 +114,11 @@ class ConvertCOCO2LabelMeDialog(QtWidgets.QDialog):
         if not folder:
             return
         self.annotations_edit.setText(folder)
-        if not self.output_edit.text().strip():
-            self.output_edit.setText(str(Path(folder).parent / "labelme_dataset"))
+        current_out = self.output_edit.text().strip()
+        if not current_out or current_out == self._last_auto_output_dir:
+            new_out = str(Path(folder).parent / "labelme_dataset")
+            self._last_auto_output_dir = new_out
+            self.output_edit.setText(new_out)
 
     def _browse_images(self) -> None:
         folder = QtWidgets.QFileDialog.getExistingDirectory(
@@ -152,10 +156,30 @@ class ConvertCOCO2LabelMeDialog(QtWidgets.QDialog):
                 self, "Invalid Input", "Images directory does not exist."
             )
             return
+
+        ann_resolved = annotations_dir.resolve()
+        out_resolved = output_dir.resolve()
+        img_resolved = images_dir.resolve() if images_dir else None
+        if out_resolved == ann_resolved or out_resolved in ann_resolved.parents:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Invalid Output Directory",
+                "Output directory cannot be the same as or a parent of the COCO annotations directory.",
+            )
+            return
+        if img_resolved is not None and (
+            out_resolved == img_resolved or out_resolved in img_resolved.parents
+        ):
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Invalid Output Directory",
+                "Output directory cannot be the same as or a parent of the images directory.",
+            )
+            return
         self._config = ConvertCOCO2LabelMeConfig(
-            annotations_dir=annotations_dir.resolve(),
-            output_dir=output_dir.resolve(),
-            images_dir=(images_dir.resolve() if images_dir else None),
+            annotations_dir=ann_resolved,
+            output_dir=out_resolved,
+            images_dir=img_resolved,
             recursive=bool(self.recursive_check.isChecked()),
             link_mode=str(self.link_mode_combo.currentText()),
             write_pose_schema=bool(self.write_pose_schema_check.isChecked()),

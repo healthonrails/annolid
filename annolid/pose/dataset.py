@@ -503,33 +503,46 @@ def load_pose_samples(
             )
         )
 
-    # Also include explicit negative frames from LabelMe directories (shapes=[]).
+    # Also include explicit negative frames from LabelMe directories (shapes=[]),
+    # covering both nested directories and NDJSON AnnotationStore records.
     if include_negative_frames and source_path is not None and source_path.is_dir():
+        from annolid.datasets.labelme_collection import is_non_labelme_json
+        from annolid.utils.annotation_store import iter_dual_source_frame_records
+
         neg_frames, _conflicts = discover_negative_frame_indices(source_path)
-        for json_path in sorted(source_path.glob("*.json")):
-            if _is_auxiliary_json_name(json_path.name):
-                continue
-            try:
-                payload = load_labelme_json(json_path)
-            except Exception:
-                continue
+        seen_image_paths: set[Path] = {
+            s.image_path.resolve() for s in samples if s.image_path is not None
+        }
+        for json_path, dual_fnum, payload, _stat_path in iter_dual_source_frame_records(
+            source_path,
+            recursive=True,
+            exclude_json=lambda p: _is_auxiliary_json_name(p.name)
+            or is_non_labelme_json(p),
+            canonical_store_only=False,
+        ):
             if (
                 not isinstance(payload, dict)
                 or not isinstance(payload.get("shapes"), list)
                 or not is_negative_frame_payload(payload)
             ):
                 continue
-            img_path = resolve_image_path(json_path)
+            img_path = resolve_image_path(json_path, payload=payload)
             if img_path is None or not img_path.is_file():
                 continue
-            # Extract frame number if present; otherwise hash stem deterministically.
-            digits = "".join(ch for ch in json_path.stem.split("_")[-1] if ch.isdigit())
-            f_idx = int(digits) if digits else len(samples) + 100000
+            resolved_img = img_path.resolve()
+            if resolved_img in seen_image_paths:
+                continue
+            if dual_fnum is not None:
+                f_idx = int(dual_fnum)
+            else:
+                digits = "".join(
+                    ch for ch in json_path.stem.split("_")[-1] if ch.isdigit()
+                )
+                f_idx = int(digits) if digits else len(samples) + 100000
             if f_idx in seen_frames and f_idx not in neg_frames:
                 continue
-            if any(s.image_path == img_path for s in samples):
-                continue
             seen_frames.add(f_idx)
+            seen_image_paths.add(resolved_img)
             samples.append(
                 PoseSample(
                     image_path=img_path,
@@ -552,6 +565,8 @@ def split_pose_samples(
     seed: int = 42,
 ) -> Tuple[List[PoseSample], List[PoseSample]]:
     """Split samples into train/val deterministically, grouping by ``source_group`` when possible."""
+    from annolid.datasets._utils import balanced_group_split_keys
+
     items = list(samples)
     if len(items) <= 1:
         return items, list(items)
@@ -562,16 +577,19 @@ def split_pose_samples(
     for s in items:
         groups.setdefault(str(s.source_group or "default"), []).append(s)
 
-    # Group-level split when >= 3 distinct source groups exist (prevents temporal/session leakage).
-    if len(groups) >= 3:
-        group_keys = sorted(groups.keys())
-        rng.shuffle(group_keys)
-        n_val_groups = max(1, int(round(len(group_keys) * val_frac)))
-        val_keys = set(group_keys[:n_val_groups])
+    # Group-level split whenever >= 2 distinct source groups exist (prevents video/session leakage).
+    if len(groups) >= 2:
+        train_keys, val_keys, _test_keys = balanced_group_split_keys(
+            {k: len(v) for k, v in groups.items()},
+            val_size=val_frac,
+            test_size=0.0,
+            seed=int(seed),
+        )
+        val_set = set(val_keys)
         train_out: List[PoseSample] = []
         val_out: List[PoseSample] = []
         for k in sorted(groups.keys()):
-            if k in val_keys:
+            if k in val_set:
                 val_out.extend(groups[k])
             else:
                 train_out.extend(groups[k])
@@ -808,19 +826,59 @@ def _parse_point_shapes_record(
     if not point_shapes:
         return [], []
 
-    known_set = set(known_kp_names or ())
-    group_ids = {s.get("group_id") for s in point_shapes}
-    multi_group = len(group_ids) > 1
+    from annolid.annotation.keypoint_visibility import visibility_from_labelme_shape
 
-    # Check if prefixes like "resident_" / "intruder_" are used.
-    prefix_counts: Dict[str, int] = {}
+    known_set = set(known_kp_names or ())
+    anatomical_prefixes = frozenset(
+        {
+            "left",
+            "right",
+            "top",
+            "bottom",
+            "front",
+            "back",
+            "upper",
+            "lower",
+            "fore",
+            "hind",
+            "mid",
+            "tail",
+            "head",
+            "body",
+            "ear",
+            "eye",
+            "hip",
+            "paw",
+            "foot",
+            "leg",
+            "wing",
+            "fin",
+        }
+    )
+
+    # Check whether labels carry true instance prefixes (e.g. "resident_nose" / "intruder_nose")
+    # without shattering underscored anatomical names like "left_ear" / "right_hip" / "tail_base".
+    prefix_suffixes: Dict[str, set[str]] = {}
     for s in point_shapes:
         lbl = str(s.get("label") or "").strip()
-        if "_" in lbl:
-            pref = lbl.split("_", 1)[0]
-            prefix_counts[pref] = prefix_counts.get(pref, 0) + 1
-    has_prefix_groups = multi_group or (
-        len(prefix_counts) >= 2 and all(c >= 3 for c in prefix_counts.values())
+        if "_" not in lbl or (known_set and lbl in known_set):
+            continue
+        pref, suf = lbl.split("_", 1)
+        if not pref or not suf or pref.lower() in anatomical_prefixes:
+            continue
+        if known_set and suf not in known_set:
+            continue
+        prefix_suffixes.setdefault(pref, set()).add(suf)
+
+    suffix_to_prefixes: Dict[str, int] = {}
+    for _pref, sufs in prefix_suffixes.items():
+        for suf in sufs:
+            suffix_to_prefixes[suf] = suffix_to_prefixes.get(suf, 0) + 1
+    shared_suffixes = {suf for suf, cnt in suffix_to_prefixes.items() if cnt >= 2}
+    has_prefix_groups = (len(prefix_suffixes) >= 2 and bool(shared_suffixes)) or (
+        bool(known_set)
+        and bool(prefix_suffixes)
+        and any(suf in known_set for sufs in prefix_suffixes.values() for suf in sufs)
     )
 
     for s in point_shapes:
@@ -835,7 +893,12 @@ def _parse_point_shapes_record(
         if not (math.isfinite(x) and math.isfinite(y)):
             continue
         gid = s.get("group_id")
-        if has_prefix_groups and "_" in lbl:
+        if (
+            has_prefix_groups
+            and "_" in lbl
+            and not (known_set and lbl in known_set)
+            and lbl.split("_", 1)[0] in prefix_suffixes
+        ):
             pref, kp_name = lbl.split("_", 1)
             inst_key = (gid if gid is not None else None, pref)
         else:
@@ -846,12 +909,8 @@ def _parse_point_shapes_record(
         if kp_name not in discovered_set:
             discovered_set.add(kp_name)
             discovered_kps.append(kp_name)
-        flags = s.get("flags") if isinstance(s.get("flags"), Mapping) else {}
-        vis = int(KeypointVisibility.VISIBLE)
-        if flags.get("kp_occluded"):
-            vis = int(KeypointVisibility.OCCLUDED)
-        elif flags.get("kp_missing"):
-            vis = int(KeypointVisibility.MISSING)
+        raw_vis = visibility_from_labelme_shape(s)
+        vis = 2 if raw_vis is None else int(raw_vis)
         grouped.setdefault(inst_key, {})[kp_name] = PosePoint(
             x=x, y=y, visibility=vis, score=1.0
         )
@@ -917,29 +976,40 @@ def _discover_annotation_records(
                 f"Annotation directory not found for video {video_path.name}: expected {cand_dir}"
             )
 
-    ndjson_file: Optional[Path] = None
+    from annolid.utils.annotation_store import (
+        AnnotationStore,
+        _record_to_labelme_payload,
+        iter_annotation_stores_in_dir,
+    )
+
+    ndjson_files: List[Path] = []
     if src.is_file() and src.suffix.lower() == ".ndjson":
-        ndjson_file = src
+        ndjson_files = [src]
     elif src.is_dir():
-        nds = sorted(src.glob("*_annotations.ndjson"))
-        if nds:
-            ndjson_file = nds[0]
+        ndjson_files = iter_annotation_stores_in_dir(src)
 
     records_by_frame: Dict[int, Dict[str, Any]] = {}
-    if ndjson_file is not None:
-        with ndjson_file.open("r", encoding="utf-8") as fh:
-            for line_i, line in enumerate(fh):
-                line = line.strip()
-                if not line:
+    for nd_path in ndjson_files:
+        try:
+            store = AnnotationStore(nd_path)
+            for f_idx, raw_rec in store.iter_records().items():
+                if not isinstance(raw_rec, dict):
                     continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                f_idx = _extract_frame_index_from_record(rec, line_i)
-                records_by_frame[f_idx] = rec
+                records_by_frame[int(f_idx)] = _record_to_labelme_payload(raw_rec)
+        except Exception:
+            with nd_path.open("r", encoding="utf-8") as fh:
+                for line_i, line in enumerate(fh):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    f_idx = _extract_frame_index_from_record(rec, line_i)
+                    records_by_frame[f_idx] = rec
     if src.is_dir():
         # Always overlay per-frame disk JSONs (manual seeds / edits) over store records.
         json_files = sorted(
@@ -956,7 +1026,7 @@ def _discover_annotation_records(
             fallback_f = int(m.group(1)) if m else idx
             f_idx = _extract_frame_index_from_record(rec, fallback_f)
             records_by_frame[f_idx] = rec
-    elif ndjson_file is None:
+    elif not ndjson_files:
         raise FileNotFoundError(f"Unsupported annotation source: {src}")
 
     ordered = sorted(records_by_frame.items(), key=lambda kv: kv[0])

@@ -473,9 +473,16 @@ class DinoKPSEGPoseDataset(torch.utils.data.Dataset):
         model_id = str(getattr(self.extractor, "model_id", "") or "")
         short_side = str(getattr(cfg, "short_side", "") or "")
         patch_size = str(getattr(self.extractor, "patch_size", "") or "")
-        payload = f"{model_id}|{short_side}|{patch_size}|{layers_token}|{self.feature_merge}|{image_path}".encode(
-            "utf-8", errors="ignore"
-        )
+        stat_token = ""
+        try:
+            st = Path(image_path).stat()
+            stat_token = f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            stat_token = ""
+        payload = (
+            f"{model_id}|{short_side}|{patch_size}|{layers_token}|{self.feature_merge}"
+            f"|{self.cache_dtype}|{stat_token}|{image_path}"
+        ).encode("utf-8", errors="ignore")
         if cache_salt:
             payload = payload + b"|" + bytes(cache_salt)
         digest = hashlib.sha1(payload, usedforsecurity=False).hexdigest()
@@ -631,8 +638,8 @@ class DinoKPSEGPoseDataset(torch.utils.data.Dataset):
             cache_salt = None
 
         try:
-            pil = Image.open(image_path)
-            pil = ImageOps.exif_transpose(pil.convert("RGB"))
+            with Image.open(image_path) as raw_pil:
+                pil = ImageOps.exif_transpose(raw_pil.convert("RGB"))
         except Exception as exc:
             self._getitem_error_count += 1
             if self._getitem_error_count <= 5 or self._getitem_error_count % 50 == 0:

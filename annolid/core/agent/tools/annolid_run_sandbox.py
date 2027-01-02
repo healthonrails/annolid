@@ -424,7 +424,7 @@ class AnnolidRunSandboxMixin:
                 check_candidate(positional_args[1], write_target=True)
                 _check_all_write_positionals(positional_args[2:])
         elif (
-            subcommand == "import-pose"
+            subcommand in {"import-pose", "extract-frames", "extract-outliers"}
             and len(positional_args) >= 2
             and not has_explicit_output_flag
         ):

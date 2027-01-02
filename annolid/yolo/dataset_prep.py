@@ -291,19 +291,30 @@ def count_dataset_images(
         return 0
     if any(ch in path_str for ch in ("*", "?", "[")):
         try:
-            base = (
-                root_dir
-                if (root_dir is not None and not Path(path_str).is_absolute())
-                else Path(".")
-            )
+            raw_p = Path(path_str).expanduser()
+            if raw_p.is_absolute():
+                prefix_parts: List[str] = []
+                glob_parts: List[str] = []
+                in_glob = False
+                for part in raw_p.parts:
+                    if not in_glob and not any(ch in part for ch in ("*", "?", "[")):
+                        prefix_parts.append(part)
+                    else:
+                        in_glob = True
+                        glob_parts.append(part)
+                base = Path(*prefix_parts) if prefix_parts else Path(raw_p.anchor)
+                pattern = "/".join(glob_parts)
+            else:
+                base = root_dir if root_dir is not None else Path(".")
+                pattern = path_str
             count = 0
-            for f in base.glob(path_str):
-                if f.suffix.lower() in _IMAGE_EXTENSIONS:
+            for f in base.glob(pattern):
+                if f.is_file() and f.suffix.lower() in _IMAGE_EXTENSIONS:
                     count += 1
                     if max_entries > 0 and count >= max_entries:
                         break
             return count
-        except OSError:
+        except (OSError, NotImplementedError, ValueError):
             return 0
 
     p = Path(path_str).expanduser()
@@ -315,7 +326,7 @@ def count_dataset_images(
             scanned = 0
             for f in p.rglob("*"):
                 scanned += 1
-                if f.suffix.lower() in _IMAGE_EXTENSIONS:
+                if f.is_file() and f.suffix.lower() in _IMAGE_EXTENSIONS:
                     count += 1
                 if max_entries > 0 and scanned >= max_entries:
                     break
@@ -326,7 +337,7 @@ def count_dataset_images(
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                candidate = Path(line)
+                candidate = Path(line).expanduser()
                 if not candidate.is_absolute():
                     cand_parent = p.parent / candidate
                     if cand_parent.exists():
@@ -335,11 +346,16 @@ def count_dataset_images(
                         candidate = root_dir / candidate
                     else:
                         candidate = cand_parent
-                if candidate.exists():
+                if (
+                    candidate.is_file()
+                    and candidate.suffix.lower() in _IMAGE_EXTENSIONS
+                ):
                     count += 1
                     if max_entries > 0 and count >= max_entries:
                         break
             return count
+        if p.is_file() and p.suffix.lower() in _IMAGE_EXTENSIONS:
+            return 1
     except OSError:
         return 0
     return 0
@@ -702,7 +718,7 @@ def write_temp_yolo_yaml(
                 pass
         Path(temp_path).unlink(missing_ok=True)
         raise
-    return Path(temp_path)
+    return Path(temp_path).resolve()
 
 
 def write_durable_yolo_yaml(data_cfg: Dict[str, Any], target_path: Path) -> Path:

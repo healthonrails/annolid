@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import logging
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import zipfile
 
 from annolid.annotation.pose_interop.converters import import_pose_to_labelme
 from annolid.annotation.pose_interop.labelme import build_label_mapper
@@ -24,6 +27,8 @@ from annolid.annotation.pose_interop.sleap import (
 )
 from annolid.annotation.pose_schema import PoseSchema
 from annolid.utils.annotation_compat import __version__ as LABELME_VERSION
+
+logger = logging.getLogger(__name__)
 
 
 def make_labelme_json(
@@ -106,7 +111,7 @@ def convert_sleap_h5_to_labelme_summary(
         overwrite=overwrite,
     )
 
-    # Preserve multi-skeleton pose_schema_<i>.json exports for .slp files with >1 skeleton.
+    # Preserve multi-skeleton pose_schema_<i>.json exports for .slp / zip .slp files with >1 skeleton.
     schema_files: List[str] = []
     if summary.get("pose_schema"):
         schema_files.append(str(summary["pose_schema"]))
@@ -119,6 +124,34 @@ def convert_sleap_h5_to_labelme_summary(
                         out_root, sk, filename=f"pose_schema_{idx}.json"
                     )
                     schema_files.append(str(p))
+    elif sleap_kind == "zip_slp":
+        try:
+            with zipfile.ZipFile(src_path, "r") as zf:
+                h5_members = [
+                    m
+                    for m in zf.namelist()
+                    if m.lower().endswith((".slp", ".h5", ".hdf5"))
+                ]
+                if h5_members:
+                    with tempfile.TemporaryDirectory(
+                        prefix="annolid_slp_sk_"
+                    ) as tmpdir:
+                        tmp_h5 = Path(tmpdir) / "embedded.slp"
+                        tmp_h5.write_bytes(zf.read(h5_members[0]))
+                        with SleapH5Reader(tmp_h5) as reader:
+                            skeletons = reader.read_skeletons()
+                            if len(skeletons) > 1:
+                                for idx, sk in enumerate(skeletons):
+                                    p = write_pose_schema(
+                                        out_root, sk, filename=f"pose_schema_{idx}.json"
+                                    )
+                                    schema_files.append(str(p))
+        except Exception as exc:
+            logger.debug(
+                "Skipping secondary multi-skeleton export for zip SLEAP %s: %s",
+                src_path,
+                exc,
+            )
 
     summary["sleap_kind"] = sleap_kind
     summary["pose_schemas"] = schema_files
@@ -155,12 +188,16 @@ def convert_sleap_h5_to_labelme(
         min_score=min_score,
         overwrite=overwrite,
     )
-    print(
-        f"[sleap2labelme] wrote {summary['json_written']} LabelMe JSONs to: {summary['output_dir']}"
+    logger.info(
+        "[sleap2labelme] wrote %s LabelMe JSONs to: %s",
+        summary["json_written"],
+        summary["output_dir"],
     )
     if save_frames and summary.get("frames_extracted"):
-        print(
-            f"[sleap2labelme] saved {summary['frames_extracted']} frames to: {summary['output_dir']}"
+        logger.info(
+            "[sleap2labelme] saved %s frames to: %s",
+            summary["frames_extracted"],
+            summary["output_dir"],
         )
     return Path(summary["output_dir"])
 
@@ -221,7 +258,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        convert_sleap_h5_to_labelme(
+        summary = convert_sleap_h5_to_labelme_summary(
             args.sleap,
             args.out,
             save_frames=not args.no_save_frames,
@@ -234,6 +271,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             include_occluded=not args.skip_occluded,
             min_score=args.min_score,
         )
+        print(
+            f"[sleap2labelme] wrote {summary['json_written']} LabelMe JSONs to: {summary['output_dir']}"
+        )
+        if not args.no_save_frames and summary.get("frames_extracted"):
+            print(
+                f"[sleap2labelme] saved {summary['frames_extracted']} frames to: {summary['output_dir']}"
+            )
         return 0
     except Exception as e:
         print(f"[sleap2labelme] ERROR: {e}", file=sys.stderr)

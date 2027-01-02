@@ -40,6 +40,8 @@ class AnnolidRunPolicyMixin:
             "dino-kpseg-precompute",
             "dino-kpseg-split",
             "export-pose",
+            "extract-frames",
+            "extract-outliers",
             "glitter2-export",
             "import-deeplabcut-training-data",
             "import-pose",
@@ -419,6 +421,7 @@ class AnnolidRunPolicyMixin:
     )
     _READ_PATH_FLAGS = frozenset(
         {
+            "--annotation-dir",
             "--base-weights",
             "--bib-file",
             "--bundle-dir",
@@ -432,6 +435,7 @@ class AnnolidRunPolicyMixin:
             "--credentials",
             "--data",
             "--dataset-dir",
+            "--embedding-index",
             "--env-file",
             "--events-csv",
             "--file",

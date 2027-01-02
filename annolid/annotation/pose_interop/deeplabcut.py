@@ -672,7 +672,12 @@ def read_dlc_raw_dataframe(
     *,
     for_training: bool = False,
 ) -> pd.DataFrame:
-    """Read a DeepLabCut / Lightning Pose CSV or H5 file into a MultiIndex DataFrame."""
+    """Read a DeepLabCut / Lightning Pose CSV or H5 file into a MultiIndex DataFrame.
+
+    HDF5 files are parsed with the pure-``h5py`` reader (restricted literal
+    unpickling only) so untrusted ``.h5`` files cannot trigger arbitrary pickle
+    code execution through PyTables / ``pandas.read_hdf``.
+    """
     pd = _require_pandas()
     target = Path(path).expanduser()
     if not target.exists():
@@ -680,27 +685,6 @@ def read_dlc_raw_dataframe(
 
     suffix = target.suffix.lower()
     if suffix in (".h5", ".hdf", ".hdf5"):
-        try:
-            df = pd.read_hdf(target)
-            if isinstance(df, pd.DataFrame):
-                return df
-        except ImportError:
-            pass
-        except (
-            OSError,
-            ValueError,
-            LookupError,
-            TypeError,
-            RuntimeError,
-            AttributeError,
-            NotImplementedError,
-        ):
-            # Fall back to pure-h5py fixed-format reader before propagating error.
-            logger.debug(
-                "pandas.read_hdf failed for %s; falling back to h5py reader",
-                target,
-                exc_info=True,
-            )
         return _read_pandas_fixed_hdf5_via_h5py(target)
 
     header_levels = detect_dlc_csv_header_levels(target)

@@ -982,12 +982,18 @@ def _resolve_coco_image_path(
     if ann_path is not None:
         ann_parent = ann_path.parent
         candidates.append((ann_parent, ann_parent / rel))
-        candidates.append((ann_parent, ann_parent / rel.name))
     candidates.extend(
         [
             (image_root, image_root / rel),
             (root, root / rel),
             (root / "images", root / "images" / rel),
+        ]
+    )
+    if ann_path is not None:
+        ann_parent = ann_path.parent
+        candidates.append((ann_parent, ann_parent / rel.name))
+    candidates.extend(
+        [
             (image_root, image_root / rel.name),
             (root / "images", root / "images" / rel.name),
         ]
@@ -1007,23 +1013,9 @@ def _resolve_coco_image_path(
 
 
 def _install_file(src: Path, dst: Path, *, mode: str = "hardlink") -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        dst.unlink()
+    from annolid.utils.atomic_io import install_file
 
-    if mode == "copy":
-        shutil.copy2(src, dst)
-        return
-    if mode == "symlink":
-        dst.symlink_to(src)
-        return
-    if mode == "hardlink":
-        try:
-            dst.hardlink_to(src)
-        except OSError:
-            shutil.copy2(src, dst)
-        return
-    raise ValueError(f"Unsupported link mode: {mode!r}")
+    install_file(src, dst, mode=mode, overwrite=True)
 
 
 def load_coco_pose_spec(data_yaml: Path) -> CocoPoseDatasetSpec:
@@ -1207,6 +1199,12 @@ def materialize_coco_pose_as_yolo(
             raise ValueError(
                 f"Refusing to materialize YOLO dataset into COCO source root or ancestor: {output_dir}"
             )
+    # Pre-validate annotation JSON payloads before removing an existing output_dir.
+    preloaded_anns: Dict[Path, Dict[str, object]] = {}
+    for ann_p in (spec.train_ann, spec.val_ann, spec.test_ann):
+        if ann_p is not None and Path(ann_p).exists():
+            preloaded_anns[Path(ann_p)] = _load_coco_payload(Path(ann_p))
+
     if output_dir.exists():
         shutil.rmtree(output_dir)
     (output_dir / "images" / "train").mkdir(parents=True, exist_ok=True)
@@ -1225,7 +1223,7 @@ def materialize_coco_pose_as_yolo(
     ) -> int:
         if ann_path is None:
             return 0
-        payload = _load_coco_payload(ann_path)
+        payload = preloaded_anns.get(Path(ann_path)) or _load_coco_payload(ann_path)
         images_raw = payload.get("images")
         ann_raw = payload.get("annotations")
         images_list = images_raw if isinstance(images_raw, list) else []
@@ -1539,11 +1537,20 @@ def _load_kpt_names(payload: Dict[str, object], *, kpt_count: int) -> List[str]:
 
 
 def _labelme_iter_pairs_from_dir(root: Path) -> Tuple[List[Path], List[Optional[Path]]]:
-    from annolid.datasets.labelme_collection import resolve_image_path
+    from annolid.datasets.labelme_collection import (
+        is_non_labelme_json,
+        resolve_image_path,
+    )
+    from annolid.utils.annotation_store import iter_dual_source_frame_paths
 
     images: List[Path] = []
     jsons: List[Optional[Path]] = []
-    for json_path in sorted(Path(root).rglob(f"*{_LABELME_SUFFIX}")):
+    for json_path in iter_dual_source_frame_paths(
+        Path(root),
+        recursive=True,
+        exclude_json=is_non_labelme_json,
+        canonical_store_only=False,
+    ):
         image_path = resolve_image_path(Path(json_path))
         if image_path is None:
             continue
@@ -1556,7 +1563,10 @@ def _labelme_iter_pairs_from_jsonl(
     index_path: Path,
 ) -> Tuple[List[Path], List[Optional[Path]]]:
     from annolid.datasets.labelme_collection import iter_label_index_records
-    from annolid.utils.annotation_store import AnnotationStore
+    from annolid.utils.annotation_store import (
+        AnnotationStore,
+        iter_annotation_stores_in_dir,
+    )
 
     index_parent = Path(index_path).expanduser().resolve().parent
     latest_by_key: Dict[str, Tuple[Path, Optional[Path]]] = {}
@@ -1588,10 +1598,24 @@ def _labelme_iter_pairs_from_jsonl(
                 resolved_js = js_path
             else:
                 try:
-                    store = AnnotationStore.for_frame_path(js_path)
-                    fnum = AnnotationStore.extract_frame_number(js_path.stem)
-                    if fnum is not None and store.has_frame_fast(int(fnum)):
-                        resolved_js = js_path
+                    fnum = AnnotationStore.frame_number_from_path(js_path)
+                    if fnum is not None:
+                        store = AnnotationStore.for_frame_path(js_path)
+                        if store.store_path.exists() and store.has_frame_fast(
+                            int(fnum)
+                        ):
+                            resolved_js = js_path
+                        elif js_path.parent.is_dir():
+                            for extra_store in iter_annotation_stores_in_dir(
+                                js_path.parent
+                            ):
+                                if extra_store == store.store_path:
+                                    continue
+                                if AnnotationStore(extra_store).has_frame_fast(
+                                    int(fnum)
+                                ):
+                                    resolved_js = js_path
+                                    break
                 except Exception:
                     resolved_js = None
         dedup_key = str(resolved_js or img_path)

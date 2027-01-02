@@ -73,7 +73,10 @@ def deeplabcut_to_labelme_json(
 
     if output_dir is None:
         if resolved_video is not None:
-            resolved_out = resolved_video.with_suffix("")
+            candidate_out = resolved_video.with_suffix("")
+            if candidate_out == resolved_video:
+                candidate_out = resolved_video.parent / f"{resolved_video.name}_labelme"
+            resolved_out = candidate_out
         else:
             resolved_out = resolved_table.parent / f"{resolved_table.stem}_labelme"
     else:
@@ -120,11 +123,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="Output directory for LabelMe JSON files.",
     )
-    parser.add_argument(
+    animal_group = parser.add_mutually_exclusive_group()
+    animal_group.add_argument(
         "--multi-animal",
+        dest="multi_animal",
         action="store_true",
         default=None,
         help="Hint that the input is multi-animal (auto-detected by default).",
+    )
+    animal_group.add_argument(
+        "--single-animal",
+        dest="multi_animal",
+        action="store_false",
+        help="Hint that the input is single-animal (auto-detected by default).",
     )
     parser.add_argument(
         "--min-likelihood",

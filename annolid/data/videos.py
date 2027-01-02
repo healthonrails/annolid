@@ -83,7 +83,7 @@ def test_cmd(cmd, *, timeout: float = 15.0):
         if os.name == "nt":
             extra_kwargs["creationflags"] = 0x08000000
 
-        subprocess.run(
+        proc = subprocess.run(
             cmd,
             capture_output=True,
             stdin=subprocess.DEVNULL,
@@ -91,33 +91,37 @@ def test_cmd(cmd, *, timeout: float = 15.0):
             check=False,
             **extra_kwargs,
         )
+        if proc.returncode != 0:
+            return False, OSError(
+                f"Command exited with status {proc.returncode}: {cmd}"
+            )
     except Exception as err:
         return False, err
     return True, None
 
 
 def get_ffmpeg_path():
-    """Test and find the correct ffmpeg binary file.
-    Modified from moviepy.
-    """
-    ffmpeg_binary = os.getenv("FFMPEG_BINARY", "ffmpeg-imageio")
-    if ffmpeg_binary == "ffmpeg-imageio":
-        from imageio.plugins.ffmpeg import get_exe
+    """Test and find the correct ffmpeg binary file."""
+    ffmpeg_binary = os.getenv("FFMPEG_BINARY", "auto-detect")
+    if ffmpeg_binary in {"ffmpeg-imageio", "auto-detect"}:
+        try:
+            from annolid.core.media.audio import _resolve_ffmpeg_binary
 
-        ffmpeg_binary = get_exe()
-    elif ffmpeg_binary == "auto-detect":
-        if test_cmd(["ffmpeg"])[0]:
-            ffmpeg_binary = "ffmpeg"
-        elif test_cmd(["ffmpeg.exe"])[0]:
-            ffmpeg_binary = "ffmpeg.exe"
-        else:
-            ffmpeg_binary = "unset"
-    else:
-        success, err = test_cmd([ffmpeg_binary])
-        if not success:
-            raise OSError(
-                f"{err} - The path specified for the ffmpeg binary might be wrong"
-            )
+            resolved = _resolve_ffmpeg_binary()
+            if resolved:
+                return resolved
+        except Exception as exc:
+            logger.debug("Falling back from _resolve_ffmpeg_binary: %s", exc)
+        if test_cmd(["ffmpeg", "-version"])[0]:
+            return "ffmpeg"
+        if test_cmd(["ffmpeg.exe", "-version"])[0]:
+            return "ffmpeg.exe"
+        return "unset"
+    success, err = test_cmd([ffmpeg_binary, "-version"])
+    if not success:
+        raise OSError(
+            f"{err} - The path specified for the ffmpeg binary might be wrong"
+        )
     return ffmpeg_binary
 
 
@@ -127,7 +131,7 @@ def ffmpeg_extract_subclip(
     t2,
     targetname=None,
     *,
-    timeout: Optional[float] = None,
+    timeout: Optional[float] = 600.0,
 ):
     """
      Makes a new video file playing video file ``filename`` between
@@ -139,31 +143,43 @@ def ffmpeg_extract_subclip(
         t1: Start time (seconds).
         t2: End time (seconds).
         targetname: Optional output path.
-        timeout: Optional timeout (seconds) passed to ffmpeg. If None, wait indefinitely.
+        timeout: Optional timeout (seconds) passed to ffmpeg (default: 600s).
     """
-    name, ext = os.path.splitext(filename)
+    t1_val = float(t1)
+    t2_val = float(t2)
+    if t2_val <= t1_val:
+        raise ValueError(f"t2 ({t2_val}) must be greater than t1 ({t1_val}).")
+
+    src_str = str(filename)
+    if src_str.startswith("-"):
+        src_str = str(Path(src_str).resolve())
+
+    name, ext = os.path.splitext(src_str)
     if not targetname:
-        T1, T2 = (int(1000 * t) for t in (t1, t2))
+        T1, T2 = (int(1000 * t) for t in (t1_val, t2_val))
         ext_norm = ext if ext.startswith(".") else (f".{ext}" if ext else "")
         targetname = f"{name}SUB{T1}_{T2}{ext_norm}"
+    dst_str = str(targetname)
+    if dst_str.startswith("-"):
+        dst_str = str(Path(dst_str).resolve())
 
     ffmpeg_binary = get_ffmpeg_path()
     cmd = [
         ffmpeg_binary,
         "-y",
         "-ss",
-        f"{t1:0.2f}",
+        f"{t1_val:0.2f}",
         "-i",
-        filename,
+        src_str,
         "-t",
-        f"{(t2 - t1):0.2f}",
+        f"{(t2_val - t1_val):0.2f}",
         "-vcodec",
         "copy",
         "-acodec",
         "copy",
         "-strict",
         "-2",
-        targetname,
+        dst_str,
     ]
 
     popen_params: dict[str, object] = {
@@ -222,10 +238,9 @@ def key_frames(
         video_file = extract_subclip(video_file, start_seconds, end_seconds)
 
     cap = cv2.VideoCapture(video_file)
-    if not cap.isOpened():
-        raise RuntimeError(f"Unable to open video file: {video_file}")
-
     try:
+        if not cap.isOpened():
+            raise RuntimeError(f"Unable to open video file: {video_file}")
         keyframe_times = get_keyframe_timestamps(video_file)
 
         extraction_points: List[tuple[str, float]] = []
@@ -321,6 +336,11 @@ def download_youtube_video(
     """
     if not url or not url.strip():
         raise ValueError("YouTube URL must not be empty.")
+    from urllib.parse import urlparse
+
+    parsed_url = urlparse(url.strip())
+    if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
+        raise ValueError(f"YouTube URL must use http or https scheme: {url!r}")
 
     try:
         from yt_dlp import YoutubeDL
@@ -330,7 +350,9 @@ def download_youtube_video(
         ) from exc
 
     destination_root = (
-        Path(output_dir) if output_dir else Path.home() / "annolid_youtube"
+        (Path(output_dir) if output_dir else Path.home() / "annolid_youtube")
+        .expanduser()
+        .resolve()
     )
     destination_root.mkdir(parents=True, exist_ok=True)
 
@@ -338,6 +360,7 @@ def download_youtube_video(
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "merge_output_format": "mp4",
         "outtmpl": str(destination_root / "%(title)s-%(id)s.%(ext)s"),
+        "restrictfilenames": True,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -378,9 +401,15 @@ def download_youtube_video(
         if not candidate:
             continue
         if candidate.exists():
-            if candidate.suffix.lower() in valid_suffixes:
-                return candidate
-            mp4_candidate = candidate.with_suffix(".mp4")
+            resolved_cand = candidate.resolve()
+            if (
+                resolved_cand != destination_root
+                and destination_root not in resolved_cand.parents
+            ):
+                continue
+            if resolved_cand.suffix.lower() in valid_suffixes:
+                return resolved_cand
+            mp4_candidate = resolved_cand.with_suffix(".mp4")
             if mp4_candidate.exists():
                 return mp4_candidate
 
@@ -1006,10 +1035,11 @@ def extract_frames(
 
                     heap_entry = (q_score, heap_seq, frame_number, frame)
                     heap_seq += 1
-                    if len(keeped_frames) < num_frames:
-                        heapq.heappush(keeped_frames, heap_entry)
-                    else:
-                        heapq.heappushpop(keeped_frames, heap_entry)
+                    if num_frames > 0:
+                        if len(keeped_frames) < num_frames:
+                            heapq.heappush(keeped_frames, heap_entry)
+                        else:
+                            heapq.heappushpop(keeped_frames, heap_entry)
 
                     if show_flow:
                         cv2.imshow("Frame", rgb)
@@ -1115,11 +1145,10 @@ def extract_frames_from_video(
     os.makedirs(output_folder, exist_ok=True)
 
     cap = cv2.VideoCapture(str(video_path))
-    if not cap or not cap.isOpened():
-        raise RuntimeError(f"Unable to open video: {video_path}")
-
     saved_paths: List[str] = []
     try:
+        if not cap or not cap.isOpened():
+            raise RuntimeError(f"Unable to open video: {video_path}")
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         if frame_count <= 0:
             return []
@@ -1188,10 +1217,12 @@ def extract_frames_from_videos(input_folder, output_folder=None, num_frames=5):
     # Ensure the output folder exists
     os.makedirs(output_folder, exist_ok=True)
 
-    # Loop through all video files in the input folder
-    for video_file in os.listdir(input_folder):
+    # Loop through all video files in the input folder in deterministic sorted order
+    for video_file in sorted(os.listdir(input_folder)):
         video_path = os.path.join(input_folder, video_file)
-        if not video_file.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".mpg")):
+        if not video_file.lower().endswith(
+            (".mp4", ".avi", ".mov", ".mkv", ".mpg", ".mpeg", ".webm", ".m4v")
+        ):
             continue  # Skip non-video files
 
         try:

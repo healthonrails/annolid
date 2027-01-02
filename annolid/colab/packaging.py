@@ -8,7 +8,7 @@ import tarfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Tuple
 
 import yaml
 
@@ -111,6 +111,14 @@ class StagedInputBundle:
     notes: tuple[str, ...] = ()
 
 
+def _normalize_allowed_roots(
+    allowed_read_roots: Optional[Sequence[Path]],
+) -> Optional[Tuple[Path, ...]]:
+    if not allowed_read_roots:
+        return None
+    return tuple(Path(root).expanduser().resolve() for root in allowed_read_roots)
+
+
 def _validate_allowed_read(
     path: Path, allowed_read_roots: Optional[Sequence[Path]] = None
 ) -> Path:
@@ -118,7 +126,11 @@ def _validate_allowed_read(
     if not allowed_read_roots:
         return resolved
     for root in allowed_read_roots:
-        root_resolved = Path(root).expanduser().resolve()
+        root_resolved = (
+            root
+            if isinstance(root, Path) and root.is_absolute()
+            else Path(root).expanduser().resolve()
+        )
         if resolved == root_resolved or resolved.is_relative_to(root_resolved):
             return resolved
     raise PermissionError(f"Refusing to package path outside allowed roots: {resolved}")
@@ -131,8 +143,9 @@ def _write_dir_to_zip(
     *,
     allowed_read_roots: Optional[Sequence[Path]] = None,
 ) -> int:
+    norm_roots = _normalize_allowed_roots(allowed_read_roots)
     count = 0
-    src_resolved = _validate_allowed_read(src_dir, allowed_read_roots)
+    src_resolved = _validate_allowed_read(src_dir, norm_roots)
     for path in sorted(src_resolved.rglob("*")):
         if not path.is_file():
             continue
@@ -145,7 +158,7 @@ def _write_dir_to_zip(
             raise PermissionError(
                 f"Refusing to package symlink escaping dataset root: {path} -> {resolved_target}"
             )
-        _validate_allowed_read(resolved_target, allowed_read_roots)
+        _validate_allowed_read(resolved_target, norm_roots)
         arcname = f"{arc_prefix}/{rel.as_posix()}" if arc_prefix else rel.as_posix()
         zf.write(resolved_target, arcname)
         count += 1
@@ -158,17 +171,36 @@ def _write_json_dataset_to_zip(
     *,
     prefix: str = "dataset",
     allowed_read_roots: Optional[Sequence[Path]] = None,
+    image_root: Optional[Path] = None,
 ) -> int:
     """Package a single JSON annotation file plus ONLY its referenced media assets.
 
     Avoids sweeping unrelated sibling files or secrets from ``src_json.parent``.
     """
-    src_resolved = _validate_allowed_read(src_json, allowed_read_roots)
+    norm_roots = _normalize_allowed_roots(allowed_read_roots)
+    src_resolved = _validate_allowed_read(src_json, norm_roots)
     parent_dir = src_resolved.parent.resolve()
+    parent_images = (parent_dir.parent / "images").resolve()
+    search_bases: list[Tuple[Path, str]] = [
+        (parent_dir, ""),
+        ((parent_dir / "images").resolve(), "images"),
+    ]
+    if image_root is not None:
+        img_root_res = image_root.expanduser().resolve()
+        if img_root_res.is_dir():
+            search_bases.append((img_root_res, "images"))
+    if parent_images.is_dir() and (
+        norm_roots is None
+        or any(
+            parent_images == r or parent_images.is_relative_to(r) for r in norm_roots
+        )
+    ):
+        search_bases.append((parent_images, "images"))
+
     written_arcnames: set[str] = set()
 
     def _add_file(file_path: Path, arc_rel: str) -> None:
-        resolved = _validate_allowed_read(file_path, allowed_read_roots)
+        resolved = _validate_allowed_read(file_path, norm_roots)
         if not resolved.is_file():
             return
         arcname = f"{prefix}/{arc_rel.lstrip('/')}" if prefix else arc_rel.lstrip("/")
@@ -204,15 +236,18 @@ def _write_json_dataset_to_zip(
 
     for raw_ref in referenced_relpaths:
         norm_ref = raw_ref.replace("\\", "/")
+        if norm_ref.startswith("/") or (len(norm_ref) >= 2 and norm_ref[1] == ":"):
+            continue
         ref_path = Path(norm_ref)
         if ref_path.is_absolute() or ref_path.drive or ".." in ref_path.parts:
             continue
-        for base in (parent_dir, parent_dir / "images"):
+        for base, arc_sub in search_bases:
             cand = (base / ref_path).resolve()
-            if not cand.is_relative_to(parent_dir):
+            if not cand.is_relative_to(base):
                 continue
             if cand.is_file():
-                rel_arc = cand.relative_to(parent_dir).as_posix()
+                rel_sub = cand.relative_to(base).as_posix()
+                rel_arc = f"{arc_sub}/{rel_sub}" if arc_sub else rel_sub
                 _add_file(cand, rel_arc)
                 break
 
@@ -242,6 +277,14 @@ def _find_corresponding_yolo_labels_dir(images_dir: Path) -> Optional[Path]:
         return nested_sibling.resolve()
     sibling = images_dir.parent / "labels"
     if sibling.is_dir():
+        # Never copy a multi-split labels/ root into a single split's labels/<split>/ archive.
+        if images_dir.name.lower() in {"train", "val", "valid", "validation", "test"}:
+            has_split_subdirs = any(
+                (sibling / sp).is_dir()
+                for sp in ("train", "val", "valid", "validation", "test")
+            )
+            if has_split_subdirs:
+                return None
         return sibling.resolve()
     return None
 
@@ -494,7 +537,22 @@ def _package_generic_yaml_spec(
     notes: list[str] = []
 
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        raw_image_root = raw_cfg.get("image_root") or raw_cfg.get("images")
+        resolved_image_root: Optional[Path] = None
+        if isinstance(raw_image_root, (str, Path)) and str(raw_image_root).strip():
+            cand_ir = Path(str(raw_image_root)).expanduser()
+            resolved_image_root = (
+                cand_ir.resolve()
+                if cand_ir.is_absolute()
+                else (base_root / cand_ir).resolve()
+            )
+            resolved_image_root = _validate_allowed_read(
+                resolved_image_root, allowed_read_roots
+            )
+
         for key in (
+            "image_root",
+            "images",
             "train",
             "val",
             "valid",
@@ -526,6 +584,9 @@ def _package_generic_yaml_spec(
                 notes.append(f"Skipped missing spec path {key}={val}")
                 continue
             if resolved.is_dir():
+                if resolved == base_root and key in {"image_root", "images"}:
+                    portable_cfg[key] = "."
+                    continue
                 arc_dir = f"data/{key}"
                 file_count += _write_dir_to_zip(
                     zf,
@@ -535,10 +596,97 @@ def _package_generic_yaml_spec(
                 )
                 portable_cfg[key] = arc_dir
             elif resolved.is_file():
-                arc_file = f"data/{key}/{resolved.name}"
-                zf.write(resolved, arc_file)
-                file_count += 1
-                portable_cfg[key] = arc_file
+                if resolved.suffix.lower() == ".json" and key in {
+                    "train",
+                    "val",
+                    "valid",
+                    "test",
+                    "train_ann",
+                    "val_ann",
+                    "test_ann",
+                    "annotations",
+                }:
+                    arc_prefix = f"data/{key}"
+                    file_count += _write_json_dataset_to_zip(
+                        zf,
+                        resolved,
+                        prefix=arc_prefix,
+                        allowed_read_roots=allowed_read_roots,
+                        image_root=resolved_image_root,
+                    )
+                    portable_cfg[key] = f"{arc_prefix}/{resolved.name}"
+                elif resolved.suffix.lower() == ".jsonl" and key in {
+                    "train",
+                    "val",
+                    "valid",
+                    "test",
+                }:
+                    arc_prefix = f"data/{key}"
+                    rewritten_lines: list[str] = []
+                    used_stems: set[str] = set()
+                    for line in resolved.read_text(encoding="utf-8").splitlines():
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            rec = json.loads(stripped)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        rec_copy = dict(rec)
+                        img_raw = rec.get("image_path")
+                        js_raw = rec.get("json_path")
+                        stem_base = (
+                            Path(str(img_raw)).stem
+                            if isinstance(img_raw, str) and img_raw
+                            else f"sample_{len(used_stems)}"
+                        )
+                        unique_stem = stem_base
+                        dup_i = 1
+                        while unique_stem.lower() in used_stems:
+                            unique_stem = f"{stem_base}_{dup_i}"
+                            dup_i += 1
+                        used_stems.add(unique_stem.lower())
+                        if isinstance(img_raw, str) and img_raw.strip():
+                            img_p = Path(img_raw.strip()).expanduser()
+                            if not img_p.is_absolute():
+                                img_p = (resolved.parent / img_p).resolve()
+                            img_p = _validate_allowed_read(img_p, allowed_read_roots)
+                            if img_p.is_file():
+                                arc_img = (
+                                    f"{arc_prefix}/files/{unique_stem}{img_p.suffix}"
+                                )
+                                zf.write(img_p, arc_img)
+                                file_count += 1
+                                rec_copy["image_path"] = (
+                                    f"files/{unique_stem}{img_p.suffix}"
+                                )
+                        if isinstance(js_raw, str) and js_raw.strip():
+                            js_p = Path(js_raw.strip()).expanduser()
+                            if not js_p.is_absolute():
+                                js_p = (resolved.parent / js_p).resolve()
+                            js_p = _validate_allowed_read(js_p, allowed_read_roots)
+                            if js_p.is_file():
+                                arc_js = f"{arc_prefix}/files/{unique_stem}.json"
+                                zf.write(js_p, arc_js)
+                                file_count += 1
+                                rec_copy["json_path"] = f"files/{unique_stem}.json"
+                        rewritten_lines.append(
+                            json.dumps(rec_copy, separators=(",", ":"))
+                        )
+                    arc_file = f"{arc_prefix}/{resolved.name}"
+                    zf.writestr(
+                        arc_file,
+                        ("\n".join(rewritten_lines) + "\n") if rewritten_lines else "",
+                    )
+                    file_count += 1
+                    portable_cfg[key] = arc_file
+                else:
+                    arc_file = f"data/{key}/{resolved.name}"
+                    zf.write(resolved, arc_file)
+                    file_count += 1
+                    portable_cfg[key] = arc_file
 
         raw_sessions = raw_cfg.get("sessions")
         if isinstance(raw_sessions, list):
@@ -826,7 +974,18 @@ def package_training_dataset(
         )
 
     if src.is_file() and src.suffix.lower() in {".yaml", ".yml"}:
-        if model_key == "yolo" or src.name.lower() == "data.yaml":
+        from annolid.datasets.coco import looks_like_coco_spec
+
+        is_coco_spec = False
+        try:
+            peek_cfg = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
+            if isinstance(peek_cfg, dict) and looks_like_coco_spec(peek_cfg):
+                is_coco_spec = True
+        except Exception:
+            is_coco_spec = False
+        if not is_coco_spec and (
+            model_key == "yolo" or src.name.lower() == "data.yaml"
+        ):
             bundle = _package_yolo_yaml_dataset(
                 src, archive_path, allowed_read_roots=allowed_read_roots
             )
@@ -1048,15 +1207,35 @@ def package_inference_inputs(
 
 
 _MAX_ARCHIVE_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_ARCHIVE_EXTRACT_ENTRIES = 100_000
 
 
 def _validate_archive_member_path(raw_name: str, dest: Path) -> Path:
     normalized = str(raw_name or "").replace("\\", "/")
-    rel = Path(normalized)
-    if "\x00" in normalized or rel.is_absolute() or rel.drive or ".." in rel.parts:
+    if (
+        "\x00" in normalized
+        or normalized.startswith("/")
+        or (len(normalized) >= 2 and normalized[1] == ":")
+    ):
         raise ValueError(
             f"Refusing to extract archive member outside destination: {raw_name}"
         )
+    rel = Path(normalized)
+    if rel.is_absolute() or rel.drive or ".." in rel.parts:
+        raise ValueError(
+            f"Refusing to extract archive member outside destination: {raw_name}"
+        )
+    # Check unresolved path components BEFORE calling .resolve() so symlinks inside dest
+    # cannot be silently followed and overwritten.
+    probe = dest
+    for part in rel.parts:
+        if part in {"", "."}:
+            continue
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(
+                f"Refusing to overwrite symlink at destination: {raw_name}"
+            )
     member_path = (dest / rel).resolve()
     if dest != member_path and dest not in member_path.parents:
         raise ValueError(
@@ -1077,7 +1256,12 @@ def safe_extract_archive(archive_path: str | Path, dest_dir: str | Path) -> list
 
     if zipfile.is_zipfile(src):
         with zipfile.ZipFile(src, "r") as zf:
-            for info in zf.infolist():
+            infos = zf.infolist()
+            if len(infos) > _MAX_ARCHIVE_EXTRACT_ENTRIES:
+                raise ValueError(
+                    f"Archive contains too many entries ({len(infos)} > {_MAX_ARCHIVE_EXTRACT_ENTRIES})"
+                )
+            for info in infos:
                 mode = info.external_attr >> 16
                 if stat.S_ISLNK(mode):
                     raise ValueError(
@@ -1088,10 +1272,6 @@ def safe_extract_archive(archive_path: str | Path, dest_dir: str | Path) -> list
                     member_path.mkdir(parents=True, exist_ok=True)
                     continue
                 member_path.parent.mkdir(parents=True, exist_ok=True)
-                if member_path.is_symlink():
-                    raise ValueError(
-                        f"Refusing to overwrite symlink at destination: {info.filename}"
-                    )
                 with zf.open(info, "r") as src_f, open(member_path, "wb") as dst_f:
                     while True:
                         chunk = src_f.read(64 * 1024)
@@ -1108,7 +1288,16 @@ def safe_extract_archive(archive_path: str | Path, dest_dir: str | Path) -> list
 
     if tarfile.is_tarfile(src):
         with tarfile.open(src, "r:*") as tf:
-            for member in tf.getmembers():
+            members = tf.getmembers()
+            if len(members) > _MAX_ARCHIVE_EXTRACT_ENTRIES:
+                raise ValueError(
+                    f"Archive contains too many entries ({len(members)} > {_MAX_ARCHIVE_EXTRACT_ENTRIES})"
+                )
+            for member in members:
+                if member.issym() or member.islnk():
+                    raise ValueError(
+                        f"Refusing to extract symlink/hardlink from archive: {member.name}"
+                    )
                 member_path = _validate_archive_member_path(member.name, dest)
                 if member.isdir():
                     member_path.mkdir(parents=True, exist_ok=True)
@@ -1116,10 +1305,6 @@ def safe_extract_archive(archive_path: str | Path, dest_dir: str | Path) -> list
                 if not member.isfile():
                     continue
                 member_path.parent.mkdir(parents=True, exist_ok=True)
-                if member_path.is_symlink():
-                    raise ValueError(
-                        f"Refusing to overwrite symlink at destination: {member.name}"
-                    )
                 src_obj = tf.extractfile(member)
                 if src_obj is None:
                     continue

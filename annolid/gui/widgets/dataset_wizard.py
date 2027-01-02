@@ -228,7 +228,12 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
         self.source_edit.setToolTip(
             "Path to the directory containing LabelMe JSON or AnnotationStore NDJSON files"
         )
-        self.source_edit.textChanged.connect(self._on_source_changed)
+        self._scan_debounce_timer = QtCore.QTimer(self)
+        self._scan_debounce_timer.setSingleShot(True)
+        self._scan_debounce_timer.setInterval(250)
+        self._scan_debounce_timer.timeout.connect(self._on_source_changed)
+        self.source_edit.textChanged.connect(self._on_source_text_changed)
+        self.source_edit.editingFinished.connect(self._flush_debounced_scan)
         dir_layout.addWidget(self.source_edit)
 
         browse_btn = QtWidgets.QPushButton("Browse…")
@@ -297,6 +302,18 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
 
     def _browse_source(self) -> None:
         self._browse_dir(self.source_edit, "Select Annotation Directory")
+
+    def _on_source_text_changed(self, *_args: object) -> None:
+        if self.source_edit.hasFocus():
+            self._scan_debounce_timer.start()
+            return
+        self._scan_debounce_timer.stop()
+        self._on_source_changed()
+
+    def _flush_debounced_scan(self) -> None:
+        if self._scan_debounce_timer.isActive():
+            self._scan_debounce_timer.stop()
+            self._on_source_changed()
 
     def _on_source_changed(self, *_args: object) -> None:
         self._scan_annotations()
@@ -384,7 +401,7 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
                         if status == "valid":
                             status = "empty"
 
-                    if status != "missing_image":
+                    if status == "valid":
                         self._annotation_files.append(jf)
                         valid_count += 1
                         if image_path is not None:
@@ -783,6 +800,19 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
         pose_layout.addWidget(pose_browse)
         advanced_layout.addLayout(pose_layout)
 
+        # COCO output mode (avoids auto-detected pose_schema silently hijacking segmentation)
+        coco_mode_layout = QtWidgets.QHBoxLayout()
+        coco_mode_layout.addWidget(QtWidgets.QLabel("COCO mode:"))
+        self.coco_mode_combo = QtWidgets.QComboBox()
+        self.coco_mode_combo.addItem(
+            "Auto (Keypoints if Pose Schema else Segmentation)", "auto"
+        )
+        self.coco_mode_combo.addItem("Segmentation (polygons / masks)", "segmentation")
+        self.coco_mode_combo.addItem("Keypoints (COCO pose)", "keypoints")
+        self.coco_mode_combo.setCurrentIndex(0)
+        coco_mode_layout.addWidget(self.coco_mode_combo, 1)
+        advanced_layout.addLayout(coco_mode_layout)
+
         # Include visibility
         self.visibility_check = QtWidgets.QCheckBox(
             "Include keypoint visibility (for YOLO pose)"
@@ -799,6 +829,20 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
             "Include unlabeled or background-only frames when exporting"
         )
         advanced_layout.addWidget(self.include_empty_check)
+
+        # Group-aware split + deterministic seed
+        split_opts_layout = QtWidgets.QHBoxLayout()
+        self.group_split_check = QtWidgets.QCheckBox(
+            "Leakage-free group split (keep frames from the same video together)"
+        )
+        self.group_split_check.setChecked(False)
+        split_opts_layout.addWidget(self.group_split_check, 1)
+        split_opts_layout.addWidget(QtWidgets.QLabel("Seed:"))
+        self.seed_spin = QtWidgets.QSpinBox()
+        self.seed_spin.setRange(0, 999999)
+        self.seed_spin.setValue(0)
+        split_opts_layout.addWidget(self.seed_spin)
+        advanced_layout.addLayout(split_opts_layout)
 
         layout.addWidget(advanced_group)
 
@@ -1006,6 +1050,7 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
         return round(abs(total_pct - 1.0), 4) <= 0.01
 
     def get_config(self) -> Dict[str, Any]:
+        coco_mode = str(self.coco_mode_combo.currentData() or "auto")
         return {
             "train_split": self.train_spin.value(),
             "val_split": self.val_spin.value(),
@@ -1013,8 +1058,11 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
             "output_dir": self.output_edit.text().strip(),
             "labels_file": self.labels_edit.text().strip() or None,
             "pose_schema": self.pose_schema_edit.text().strip() or None,
+            "output_mode": coco_mode,
             "include_visibility": self.visibility_check.isChecked(),
             "include_empty": self.include_empty_check.isChecked(),
+            "group_by_source": self.group_split_check.isChecked(),
+            "seed": int(self.seed_spin.value()),
         }
 
 
@@ -1130,40 +1178,31 @@ class ExportProgressPage(_TonedLabelsWizardPage):
         worker.start()
 
     def cancel_export(self, wait_ms: int = 500) -> None:
-        from annolid.gui.qt_threads import retire_thread
+        from annolid.gui.qt_threads import retire_worker_thread
 
         worker = self._worker
         self._worker = None
         if worker is None:
             return
-        try:
-            worker.progress.disconnect(self.progress_bar.setValue)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug(
-                "Dataset export progress signal already disconnected",
-                exc_info=True,
-            )
-        try:
-            worker.log_message.disconnect(self._log)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug(
-                "Dataset export log_message signal already disconnected",
-                exc_info=True,
-            )
-        try:
-            worker.export_finished.disconnect(self._on_export_finished)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug(
-                "Dataset export finished signal already disconnected",
-                exc_info=True,
-            )
         worker.request_stop()
-        retire_thread(worker, wait_ms=wait_ms)
+        retire_worker_thread(
+            worker,
+            wait_ms=wait_ms,
+            disconnect_pairs=(
+                (worker.progress, self.progress_bar.setValue),
+                (worker.log_message, self._log),
+                (worker.export_finished, self._on_export_finished),
+            ),
+        )
 
     def _on_export_finished(self, success: bool, message: str) -> None:
+        worker = self._worker
+        created_count = (
+            getattr(worker, "created_files_count", None) if worker is not None else None
+        )
         self._worker = None
         if success:
-            self._on_export_complete()
+            self._on_export_complete(created_files_count=created_count)
         else:
             self._export_complete = False
             self._log(f"\n❌ {message}")
@@ -1172,7 +1211,7 @@ class ExportProgressPage(_TonedLabelsWizardPage):
             _apply_label_tone(self.status_label, "error", extra="font-size: 13px;")
             self.completeChanged.emit()
 
-    def _on_export_complete(self) -> None:
+    def _on_export_complete(self, *, created_files_count: Optional[int] = None) -> None:
         self._export_complete = True
         self.status_label.setText("✓ Export completed successfully!")
         _apply_label_tone(
@@ -1193,12 +1232,15 @@ class ExportProgressPage(_TonedLabelsWizardPage):
                 self.result_test.setText(f"{config['test_split']:.0%}")
             self.result_output.setText(str(self._output_path))
 
-            if self._output_path and self._output_path.exists():
-                files = [f for f in self._output_path.rglob("*") if f.is_file()]
-                if files:
-                    self._log(f"✓ Created {len(files)} files in output directory")
+            if created_files_count is not None:
+                if created_files_count > 0:
+                    self._log(
+                        f"✓ Created {created_files_count} files in output directory"
+                    )
                 else:
                     self._log("⚠ Warning: Output directory is empty")
+            elif self._output_path and self._output_path.exists():
+                self._log(f"✓ Export saved to {self._output_path}")
             else:
                 self._log("⚠ Warning: Output directory does not exist")
 
@@ -1236,6 +1278,7 @@ class ExportWorker(QtCore.QThread):
         self.fmt = str(fmt).strip().lower()
         self.config = dict(config)
         self._stop_event = threading.Event()
+        self.created_files_count: int = 0
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -1283,8 +1326,8 @@ class ExportWorker(QtCore.QThread):
         self.log_message.emit("Converting to YOLO format...")
         self.progress.emit(20)
 
-        from annolid.annotation.labelme2yolo import Labelme2YOLO
         from annolid.datasets.labelme_collection import is_non_labelme_json
+        from annolid.services.export import export_labelme_to_yolo
 
         raw_json = source.rglob("*.json") if self.recursive else source.glob("*.json")
         json_files = [
@@ -1324,27 +1367,25 @@ class ExportWorker(QtCore.QThread):
         if is_blocking_error:
             raise ValueError(err_msg)
 
-        converter = Labelme2YOLO(
-            str(source),
-            pose_schema_path=config.get("pose_schema"),
-            include_visibility=bool(config.get("include_visibility", True)),
-            recursive=self.recursive,
-            output_dir=yolo_output,
-        )
-
         self.progress.emit(50)
         self.log_message.emit(f"Converting annotations directly into {yolo_output}...")
 
-        converter.convert(
+        data_yaml_path = export_labelme_to_yolo(
+            source,
+            output_dir=yolo_output,
             val_size=float(config["val_split"]),
             test_size=float(config["test_split"]),
+            pose_schema_path=config.get("pose_schema"),
+            include_visibility=bool(config.get("include_visibility", True)),
+            recursive=self.recursive,
+            seed=int(config.get("seed", 0) or 0),
+            group_by_source=bool(config.get("group_by_source", False)),
             stop_event=self._stop_event,
         )
 
         if self.is_stop_requested():
             return
 
-        data_yaml_path = yolo_output / "data.yaml"
         if not yolo_output.is_dir() or not data_yaml_path.is_file():
             raise RuntimeError(
                 "YOLO conversion did not produce a valid dataset (missing data.yaml). "
@@ -1352,9 +1393,10 @@ class ExportWorker(QtCore.QThread):
                 "or populated AnnotationStore NDJSON files with shape annotations."
             )
 
-        created_files = [f for f in yolo_output.rglob("*") if f.is_file()]
+        created_files = sum(1 for f in yolo_output.rglob("*") if f.is_file())
+        self.created_files_count = created_files
         self.log_message.emit(
-            f"Generated {len(created_files)} files in {yolo_output} (data.yaml ready)"
+            f"Generated {created_files} files in {yolo_output} (data.yaml ready)"
         )
         self.progress.emit(100)
         self.log_message.emit("✓ YOLO dataset created successfully")
@@ -1367,11 +1409,11 @@ class ExportWorker(QtCore.QThread):
 
         labels_file = config.get("labels_file")
         pose_schema = config.get("pose_schema")
-        output_mode = (
-            "keypoints"
-            if config.get("output_mode") == "keypoints" or pose_schema
-            else "segmentation"
-        )
+        raw_mode = str(config.get("output_mode") or "auto").strip().lower()
+        if raw_mode in {"segmentation", "keypoints"}:
+            output_mode = raw_mode
+        else:
+            output_mode = "keypoints" if pose_schema else "segmentation"
         train_split = float(config.get("train_split", 0.0))
         val_split = float(config.get("val_split", 0.0))
         denom = train_split + val_split
@@ -1394,6 +1436,9 @@ class ExportWorker(QtCore.QThread):
             output_mode=output_mode,
             pose_schema_path=pose_schema,
             recursive=self.recursive,
+            seed=int(config.get("seed", 0) or 0),
+            group_by_source=bool(config.get("group_by_source", False)),
+            include_empty=bool(config.get("include_empty", False)),
         ):
             if self.is_stop_requested():
                 return
@@ -1413,6 +1458,7 @@ class ExportWorker(QtCore.QThread):
                 "Verify that the source directory contains valid LabelMe JSON/image pairs."
             )
 
+        self.created_files_count = sum(1 for f in output.rglob("*") if f.is_file())
         self.log_message.emit(f"Created COCO files: {[f.name for f in coco_files]}")
         self.progress.emit(100)
         self.log_message.emit("✓ COCO dataset created successfully")
@@ -1494,6 +1540,7 @@ class ExportWorker(QtCore.QThread):
             )
 
         write_labelme_index(pairs, index_file=index_file, source="dataset_wizard")
+        self.created_files_count = 1 if index_file.exists() else 0
 
         self.progress.emit(100)
         self.log_message.emit(

@@ -59,6 +59,7 @@ class WorkflowActionsMixin:
         num_train_frames = 0.7
         output_mode = "segmentation"
         pose_schema_path = None
+        recursive = False
         if coco_dlg.exec_():
             input_anno_dir = coco_dlg.annotation_dir
             labels_file = coco_dlg.label_list_text
@@ -66,6 +67,7 @@ class WorkflowActionsMixin:
             num_train_frames = coco_dlg.num_train_frames
             output_mode = coco_dlg.output_mode
             pose_schema_path = getattr(coco_dlg, "pose_schema_path", None)
+            recursive = bool(getattr(coco_dlg, "recursive", False))
         else:
             return
 
@@ -94,6 +96,7 @@ class WorkflowActionsMixin:
                 num_train_frames=num_train_frames,
                 output_mode=output_mode,
                 pose_schema_path=pose_schema_path,
+                recursive=recursive,
             )
             return
 
@@ -104,6 +107,7 @@ class WorkflowActionsMixin:
             train_valid_split=num_train_frames,
             output_mode=output_mode,
             pose_schema_path=pose_schema_path,
+            recursive=recursive,
         )
         pw = ProgressingWindow(label_gen)
         pw.exec_()
@@ -148,6 +152,7 @@ class WorkflowActionsMixin:
         num_train_frames: float,
         output_mode: str,
         pose_schema_path: Any,
+        recursive: bool = False,
     ) -> str:
         """Run COCO conversion and zip archival asynchronously in BackgroundTaskManager."""
         manager = self.ensure_background_task_manager()
@@ -174,6 +179,7 @@ class WorkflowActionsMixin:
                 train_valid_split=num_train_frames,
                 output_mode=output_mode,
                 pose_schema_path=pose_schema_path,
+                recursive=bool(recursive),
             )
             steps = 0
             for pct, msg in label_gen:

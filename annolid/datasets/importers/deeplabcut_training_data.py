@@ -3,14 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageOps
-
 if TYPE_CHECKING:
     import pandas as pd
 
 from annolid.annotation.keypoint_visibility import KeypointVisibility
 from annolid.annotation.pose_interop.deeplabcut import (
-    detect_dlc_csv_header_levels,
     discover_dlc_config_near,
     parse_dlc_table,
 )
@@ -22,6 +19,11 @@ from annolid.annotation.pose_interop.model import (
     is_finite_number,
 )
 from annolid.annotation.pose_schema import PoseSchema
+from annolid.datasets._utils import (
+    is_path_within_roots,
+    normalize_allowed_roots,
+    probe_image_size,
+)
 from annolid.domain.datasets import DeepLabCutTrainingImportConfig
 from annolid.utils.annotation_compat import __version__ as LABELME_VERSION
 from annolid.utils.atomic_io import atomic_write_json
@@ -29,17 +31,23 @@ from annolid.utils.atomic_io import atomic_write_json
 _MAX_RECORDED_ERRORS = 25
 
 
-def _detect_dlc_header_levels(csv_path: Path) -> int:
-    return detect_dlc_csv_header_levels(csv_path)
-
-
-def _iter_collected_data_files(root: Path, *, recursive: bool) -> Iterable[Path]:
+def _iter_collected_data_files(
+    root: Path,
+    *,
+    recursive: bool,
+    allowed_roots: Tuple[Path, ...] = (),
+) -> Iterable[Path]:
     """Yield ``CollectedData_*.csv`` and ``CollectedData_*.h5`` (deduping sibling pairs in favor of CSV)."""
     patterns = ("CollectedData_*.csv", "CollectedData_*.h5")
     found: List[Path] = []
     for pattern in patterns:
         it = root.rglob(pattern) if recursive else root.glob(pattern)
-        found.extend(p for p in it if p.is_file())
+        for p in it:
+            if not p.is_file():
+                continue
+            if allowed_roots and not is_path_within_roots(p, allowed_roots):
+                continue
+            found.append(p)
 
     # If both CollectedData_scorer.csv and CollectedData_scorer.h5 sit side by side,
     # prefer the CSV to avoid importing the same rows twice.
@@ -61,20 +69,8 @@ def _iter_collected_data_files(root: Path, *, recursive: bool) -> Iterable[Path]
         yield path
 
 
-def _iter_collected_data_csvs(root: Path, *, recursive: bool) -> Iterable[Path]:
-    pattern = "CollectedData_*.csv"
-    if recursive:
-        yield from root.rglob(pattern)
-    else:
-        yield from root.glob(pattern)
-
-
 def _is_number(value: Any) -> bool:
     return is_finite_number(value)
-
-
-def _infer_mouse_edges(keypoints: Sequence[str]) -> List[Tuple[str, str]]:
-    return infer_edges_for_keypoints(keypoints, preset="mouse")
 
 
 def build_pose_schema_from_keypoints(
@@ -283,21 +279,40 @@ def import_deeplabcut_training_data(
     pose_schema_out: Optional[Path] = None,
     pose_schema_preset: str = "mouse",
     instance_separator: str = "_",
+    allowed_read_roots: Optional[Sequence[Path | str]] = None,
 ) -> Dict[str, Any]:
+    norm_allowed_roots = normalize_allowed_roots(allowed_read_roots)
     source_dir = Path(cfg.source_dir).expanduser().resolve()
     labeled_root = Path(cfg.labeled_data_root)
     labeled_root = (
         labeled_root if labeled_root.is_absolute() else (source_dir / labeled_root)
-    )
+    ).resolve()
+    if norm_allowed_roots and not is_path_within_roots(
+        labeled_root, norm_allowed_roots
+    ):
+        raise PermissionError(
+            f"labeled_data_root is outside allowed_read_roots: {labeled_root}"
+        )
     if not labeled_root.exists():
         raise FileNotFoundError(f"labeled-data root not found: {labeled_root}")
 
     dlc_config = discover_dlc_config_near(labeled_root) or discover_dlc_config_near(
         source_dir
     )
+    if (
+        dlc_config is not None
+        and norm_allowed_roots
+        and getattr(dlc_config, "config_path", None)
+        and not is_path_within_roots(dlc_config.config_path, norm_allowed_roots)
+    ):
+        dlc_config = None
 
     collected_files = list(
-        _iter_collected_data_files(labeled_root, recursive=cfg.recursive)
+        _iter_collected_data_files(
+            labeled_root,
+            recursive=cfg.recursive,
+            allowed_roots=norm_allowed_roots,
+        )
     )
     written = 0
     skipped_existing = 0
@@ -307,6 +322,7 @@ def import_deeplabcut_training_data(
     keypoints_seen: List[str] = []
     instances_seen: List[str] = []
     instance_to_gid: Dict[str, int] = {}
+    any_multi_animal = False
 
     if dlc_config:
         for idx, ind in enumerate(dlc_config.individuals):
@@ -328,11 +344,47 @@ def import_deeplabcut_training_data(
         df = table.df
         kp_cols = table.keypoint_columns
         multi_animal = table.multi_animal
+        if multi_animal:
+            any_multi_animal = True
         path_cols = table.path_columns
 
-        for row_num, (_, row) in enumerate(df.iterrows()):
+        # Pre-extract column arrays once instead of pandas df.iterrows() per row.
+        n_rows = len(df)
+        path_arrays = [df[col].tolist() for col in path_cols[:3]]
+        index_list = df.index.tolist()
+        kp_meta: List[Tuple[str, str, str, List[Any]]] = []
+        for col in kp_cols:
+            coord = str(col[-1]).strip().lower()
+            if multi_animal:
+                individual = str(col[1]).strip()
+                bodypart = str(col[2]).strip()
+            else:
+                individual = str(cfg.instance_label)
+                bodypart = str(col[1]).strip()
+            if not bodypart or bodypart.lower().startswith("unnamed:"):
+                continue
+            kp_meta.append((individual, bodypart, coord, df[col].tolist()))
+
+        for row_num in range(n_rows):
             try:
-                path_parts = _extract_row_path_parts(row, path_cols)
+                path_parts: List[str] = []
+                for arr in path_arrays:
+                    value = arr[row_num]
+                    if value is None:
+                        continue
+                    text = str(value).strip()
+                    if text and text.lower() != "nan":
+                        path_parts.append(text)
+                if not path_parts:
+                    idx_val = index_list[row_num]
+                    if isinstance(idx_val, tuple):
+                        for elem in idx_val:
+                            text = str(elem).strip()
+                            if text and text.lower() != "nan":
+                                path_parts.append(text)
+                    elif isinstance(idx_val, str) and idx_val.strip():
+                        path_parts.append(idx_val.strip())
+
                 image_path = _resolve_image_path(
                     source_dir=source_dir,
                     labeled_root=labeled_root,
@@ -342,20 +394,56 @@ def import_deeplabcut_training_data(
                 if image_path is None or not image_path.is_file():
                     missing_images += 1
                     continue
+                if norm_allowed_roots and not is_path_within_roots(
+                    image_path, norm_allowed_roots
+                ):
+                    missing_images += 1
+                    continue
                 out_json = image_path.with_suffix(".json")
 
-                shapes, instances, keypoints = _extract_keypoints_from_row(
-                    row,
-                    kp_cols=kp_cols,
-                    multi_animal=multi_animal,
-                    default_instance=str(cfg.instance_label),
-                    instance_to_gid=instance_to_gid,
-                    instance_separator=instance_separator,
-                )
-                for kp in keypoints:
+                by_key: Dict[Tuple[str, str], Dict[str, float]] = {}
+                for individual, bodypart, coord, values_col in kp_meta:
+                    value = values_col[row_num]
+                    if not _is_number(value):
+                        continue
+                    by_key.setdefault((individual, bodypart), {})[coord] = float(value)
+
+                shapes: List[Dict[str, Any]] = []
+                row_instances: List[str] = []
+                row_keypoints: List[str] = []
+                default_inst = str(cfg.instance_label)
+                for (individual, bodypart), values in by_key.items():
+                    if "x" not in values or "y" not in values:
+                        continue
+                    instance_label = individual or default_inst
+                    if instance_label and instance_label not in row_instances:
+                        row_instances.append(instance_label)
+                    if bodypart and bodypart not in row_keypoints:
+                        row_keypoints.append(bodypart)
+                    gid: Optional[int] = None
+                    if multi_animal and instance_label:
+                        if instance_label not in instance_to_gid:
+                            instance_to_gid[instance_label] = len(instance_to_gid)
+                        gid = instance_to_gid[instance_label]
+                    shapes.append(
+                        build_labelme_point_shape(
+                            keypoint_label=bodypart,
+                            x=values["x"],
+                            y=values["y"],
+                            instance_label=instance_label or None,
+                            group_id=gid,
+                            visibility=int(KeypointVisibility.VISIBLE),
+                            score=values.get("likelihood"),
+                            is_predicted=False,
+                            prefix_with_instance=bool(instance_label),
+                            instance_separator=instance_separator,
+                        )
+                    )
+
+                for kp in row_keypoints:
                     if kp not in keypoints_seen:
                         keypoints_seen.append(kp)
-                for inst in instances:
+                for inst in row_instances:
                     if inst not in instances_seen:
                         instances_seen.append(inst)
 
@@ -364,9 +452,7 @@ def import_deeplabcut_training_data(
                     continue
 
                 try:
-                    with Image.open(image_path) as pil_raw:
-                        pil = ImageOps.exif_transpose(pil_raw)
-                        width, height = pil.size
+                    width, height = probe_image_size(image_path)
                 except Exception as exc:
                     _record_error(f"Could not read image '{image_path.name}': {exc}")
                     continue
@@ -383,7 +469,7 @@ def import_deeplabcut_training_data(
                 if not multi_animal:
                     payload["instance_label"] = str(cfg.instance_label)
 
-                atomic_write_json(out_json, payload, indent=2)
+                atomic_write_json(out_json, payload, indent=2, allow_nan=False)
                 written += 1
             except Exception as exc:
                 _record_error(f"Failed row {row_num} in {data_path.name}: {exc}")
@@ -396,7 +482,11 @@ def import_deeplabcut_training_data(
 
     schema_path = None
     if write_pose_schema and keypoints_seen:
-        insts: List[str] = list(instances_seen) if len(instances_seen) > 1 else []
+        insts: List[str] = (
+            list(instances_seen)
+            if (any_multi_animal or len(instances_seen) > 1)
+            else []
+        )
         config_edges = (
             list(dlc_config.skeleton) if (dlc_config and dlc_config.skeleton) else None
         )
@@ -410,7 +500,7 @@ def import_deeplabcut_training_data(
         schema_out = pose_schema_out or (labeled_root / "pose_schema.json")
         schema_out = (
             schema_out if schema_out.is_absolute() else (source_dir / schema_out)
-        )
+        ).resolve()
         schema.save(schema_out)
         schema_path = str(schema_out)
 

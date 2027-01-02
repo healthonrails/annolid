@@ -251,10 +251,12 @@ class ExportWorkflowController(WindowControllerBase):
             str(getattr(qc_dialog, "tracking_results", "") or "").strip() or None
         )
         skip_num_frames = max(1, int(getattr(qc_dialog, "skip_num_frames", 30) or 30))
-        score_threshold = float(getattr(qc_dialog, "score_threshold", 0.01))
-        keypoint_area_threshold = int(
-            getattr(qc_dialog, "keypoint_area_threshold", 265)
+        raw_score_threshold = getattr(qc_dialog, "score_threshold", 0.01)
+        score_threshold = float(
+            0.01 if raw_score_threshold is None else raw_score_threshold
         )
+        raw_kp_area = getattr(qc_dialog, "keypoint_area_threshold", 265)
+        keypoint_area_threshold = int(265 if raw_kp_area is None else raw_kp_area)
         key_frames = bool(getattr(qc_dialog, "key_frames", False))
         swap_left_right = bool(getattr(qc_dialog, "swap_left_right", False))
         explicit_out = str(getattr(qc_dialog, "output_dir", "") or "").strip() or None
@@ -657,3 +659,60 @@ class ExportWorkflowController(WindowControllerBase):
             "Glitter2 Export Finished",
             "\n".join(lines),
         )
+
+    def cleanup(self, *, wait_ms: int = 2000) -> None:
+        """Cancel and retire any active Quality Control or Glitter2 export workers."""
+        win = self._window
+        for prefix in ("_qc_export", "_glitter2_export"):
+            worker = getattr(win, f"{prefix}_worker", None)
+            thread = getattr(win, f"{prefix}_thread", None)
+            bridge = getattr(win, f"{prefix}_bridge", None)
+            progress = getattr(win, f"{prefix}_progress", None)
+
+            setattr(win, f"{prefix}_worker", None)
+            setattr(win, f"{prefix}_thread", None)
+            setattr(win, f"{prefix}_bridge", None)
+            setattr(win, f"{prefix}_progress", None)
+
+            if bridge is not None and callable(getattr(bridge, "deactivate", None)):
+                try:
+                    bridge.deactivate()
+                except Exception:
+                    logger.debug(
+                        "Failed deactivating %s bridge during cleanup",
+                        prefix,
+                        exc_info=True,
+                    )
+            if worker is not None and callable(getattr(worker, "cancel", None)):
+                try:
+                    worker.cancel()
+                except Exception:
+                    logger.debug(
+                        "Failed cancelling %s worker during cleanup",
+                        prefix,
+                        exc_info=True,
+                    )
+            if progress is not None:
+                try:
+                    progress.canceled.disconnect()
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Progress canceled signal already disconnected for %s",
+                        prefix,
+                        exc_info=True,
+                    )
+                try:
+                    progress.close()
+                    progress.deleteLater()
+                except RuntimeError as exc:
+                    logger.debug(
+                        "Progress dialog already deleted for %s: %s", prefix, exc
+                    )
+            if thread is not None:
+                retire_thread(
+                    thread,
+                    worker,
+                    bridge=bridge,
+                    wait_ms=wait_ms,
+                    delete_later=True,
+                )

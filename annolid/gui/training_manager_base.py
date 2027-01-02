@@ -127,30 +127,38 @@ class BaseTrainingManager(QtCore.QObject):
                 logger.debug("Could not close temp config fd after error: %s", exc)
             Path(temp_path).unlink(missing_ok=True)
             raise
-        resolved_path = Path(temp_path)
+        resolved_path = Path(temp_path).expanduser().resolve()
         self._temp_configs.append(resolved_path)
         return str(resolved_path)
 
     def _release_temp_config(self, path_str: str) -> None:
         if not path_str:
             return
-        path_obj = Path(path_str)
-        should_delete = False
+        raw_obj = Path(path_str)
         try:
-            self._temp_configs.remove(path_obj)
-            should_delete = True
-        except ValueError:
+            resolved_obj = raw_obj.expanduser().resolve()
+        except OSError:
+            resolved_obj = raw_obj
+        matched_obj: Optional[Path] = None
+        for tracked in list(self._temp_configs):
+            try:
+                tracked_res = tracked.expanduser().resolve()
+            except OSError:
+                tracked_res = tracked
+            if tracked == raw_obj or tracked_res == resolved_obj:
+                self._temp_configs.remove(tracked)
+                matched_obj = tracked_res
+                break
+        if matched_obj is None:
             # Never delete user-provided configs here. Only manager-created
             # temp configs tracked in _temp_configs should be removed.
-            should_delete = False
-        if not should_delete:
             return
         try:
-            path_obj.unlink()
+            matched_obj.unlink()
         except FileNotFoundError:
             return
         except OSError as exc:
-            logger.debug("Could not remove temporary config %s: %s", path_obj, exc)
+            logger.debug("Could not remove temporary config %s: %s", matched_obj, exc)
 
     def _cleanup_temp_configs(self) -> None:
         while self._temp_configs:

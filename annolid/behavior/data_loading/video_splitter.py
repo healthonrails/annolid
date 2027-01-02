@@ -4,13 +4,25 @@ import csv
 import json
 import itertools
 from collections import defaultdict
+from pathlib import Path
+
+from annolid.datasets._utils import sanitize_filename_component
+from annolid.utils.atomic_io import atomic_write_text
 
 # Constants for file paths and split ratio
-BASE_FOLDER = "/content/behaivor_videos"
+BASE_FOLDER = "behavior_videos"
 OUTPUT_VIDEO_FOLDER = "behavior_video_clips"
 TRAIN_JSONL_PATH = "train_video_annotations.jsonl"
 TEST_JSONL_PATH = "test_video_annotations.jsonl"
 TRAIN_SPLIT_RATIO = 0.97
+
+
+def _open_video_file_clip(video_file_path: str):
+    try:
+        from moviepy import VideoFileClip
+    except ImportError:
+        from moviepy.editor import VideoFileClip
+    return VideoFileClip(video_file_path)
 
 
 def extract_video_segment(video_file_path, start_time, end_time, output_path):
@@ -99,14 +111,19 @@ def sample_segments_from_gaps(
     gaps, video_file_path, video_name, gap_duration, behavior_label="Others"
 ):
     """Samples segments from the gaps and returns annotation entries for 'Others' behavior."""
+    if float(gap_duration) <= 0.0:
+        raise ValueError(f"gap_duration must be positive, got {gap_duration!r}")
+    safe_video = sanitize_filename_component(video_name, fallback="video")
     entries = []
     for start, end in gaps:
         num_segments = int((end - start) // gap_duration)
         for i in range(num_segments):
             segment_start = start + i * gap_duration
             segment_end = segment_start + gap_duration
-            # Format the output file path with the video name and replace spaces with underscores
-            segment_path = f"{OUTPUT_VIDEO_FOLDER}/{video_name}_other_{segment_start}-{segment_end}.mp4"
+            segment_path = os.path.join(
+                OUTPUT_VIDEO_FOLDER,
+                f"{safe_video}_other_{segment_start}-{segment_end}.mp4",
+            )
             extract_video_segment(
                 video_file_path, segment_start, segment_end, segment_path
             )
@@ -118,13 +135,21 @@ def sample_limited_segments_from_gaps(
     gaps, video_file_path, video_name, gap_duration, max_count, behavior_label="Others"
 ):
     """Samples segments from the gaps with a limit on the number of segments for 'Others' behavior."""
+    if float(gap_duration) <= 0.0:
+        raise ValueError(f"gap_duration must be positive, got {gap_duration!r}")
+    if int(max_count) <= 0:
+        return []
+    safe_video = sanitize_filename_component(video_name, fallback="video")
     entries = []
     for start, end in gaps:
         num_segments = int((end - start) // gap_duration)
         for i in range(min(num_segments, max_count - len(entries))):
             segment_start = start + i * gap_duration
             segment_end = segment_start + gap_duration
-            segment_path = f"{OUTPUT_VIDEO_FOLDER}/{video_name}_other_{segment_start}-{segment_end}.mp4"
+            segment_path = os.path.join(
+                OUTPUT_VIDEO_FOLDER,
+                f"{safe_video}_other_{segment_start}-{segment_end}.mp4",
+            )
             extract_video_segment(
                 video_file_path, segment_start, segment_end, segment_path
             )
@@ -138,20 +163,21 @@ def sample_limited_segments_from_gaps(
 
 def process_video_file(csv_path, video_file_path, gap_duration=5):
     """Processes a video file by extracting labeled and limited 'Others' segments."""
-    from moviepy.editor import VideoFileClip
-
+    if float(gap_duration) <= 0.0:
+        raise ValueError(f"gap_duration must be positive, got {gap_duration!r}")
     start_events, stop_events = parse_behavior_events(csv_path)
+    ordered_starts = sorted(start_events, key=lambda s: float(s["time"]))
+    remaining_stops = sorted(stop_events, key=lambda s: float(s["time"]))
 
-    # Get a clean video name without spaces
-    video_name = os.path.splitext(os.path.basename(video_file_path))[0].replace(
-        " ", "_"
+    video_name = sanitize_filename_component(
+        os.path.splitext(os.path.basename(video_file_path))[0],
+        fallback="video",
     )
 
     # Extract labeled segments and count occurrences of each behavior
     labeled_entries = []
     behavior_counts = defaultdict(int)
-    remaining_stops = list(stop_events)
-    for start_event in start_events:
+    for start_event in ordered_starts:
         start_time = start_event["time"]
         behavior = start_event["behavior"]
         matching_stop = next(
@@ -166,7 +192,11 @@ def process_video_file(csv_path, video_file_path, gap_duration=5):
         if matching_stop:
             end_time = matching_stop["time"]
             remaining_stops.remove(matching_stop)
-            segment_path = f"{OUTPUT_VIDEO_FOLDER}/{video_name}_{behavior.replace(' ', '_')}_{start_time}-{end_time}.mp4"
+            safe_behavior = sanitize_filename_component(behavior, fallback="behavior")
+            segment_path = os.path.join(
+                OUTPUT_VIDEO_FOLDER,
+                f"{video_name}_{safe_behavior}_{start_time}-{end_time}.mp4",
+            )
             extract_video_segment(video_file_path, start_time, end_time, segment_path)
             labeled_entries.append(create_annotation_entry(behavior, segment_path))
             behavior_counts[behavior] += 1
@@ -175,7 +205,7 @@ def process_video_file(csv_path, video_file_path, gap_duration=5):
     max_behavior_count = max(behavior_counts.values(), default=0)
 
     # Extract "Others" segments, limited by max_behavior_count
-    with VideoFileClip(video_file_path) as video:
+    with _open_video_file_clip(video_file_path) as video:
         video_duration = video.duration
     gaps = find_gaps(start_events, list(stop_events), video_duration, gap_duration)
     other_entries = sample_limited_segments_from_gaps(
@@ -185,103 +215,106 @@ def process_video_file(csv_path, video_file_path, gap_duration=5):
     return labeled_entries + other_entries
 
 
-def split_and_save_annotations(entries, train_path, test_path, train_ratio=0.97):
-    """Splits annotations into train and test sets and saves them to JSONL files."""
-    random.shuffle(entries)
-    split_index = int(len(entries) * train_ratio)
-    train_entries, test_entries = entries[:split_index], entries[split_index:]
+def _write_jsonl_atomic(path: str, records: list[dict]) -> None:
+    payload = (
+        "\n".join(json.dumps(entry) for entry in records) + "\n" if records else ""
+    )
+    atomic_write_text(Path(path), payload, encoding="utf-8")
 
-    with open(train_path, "w", encoding="utf-8") as f:
-        for entry in train_entries:
-            f.write(json.dumps(entry) + "\n")
 
-    with open(test_path, "w", encoding="utf-8") as f:
-        for entry in test_entries:
-            f.write(json.dumps(entry) + "\n")
+def _safe_split_index(n: int, train_ratio: float) -> int:
+    if n <= 0:
+        return 0
+    if n == 1:
+        return 1 if float(train_ratio) > 0.0 else 0
+    idx = int(round(n * float(train_ratio)))
+    if float(train_ratio) <= 0.0:
+        return 0
+    if float(train_ratio) >= 1.0:
+        return n
+    return max(1, min(n - 1, idx))
+
+
+def split_and_save_annotations(
+    entries, train_path, test_path, train_ratio=0.97, *, seed=None
+):
+    """Splits annotations into train and test sets and saves them atomically."""
+    rng = random.Random(seed) if seed is not None else random
+    shuffled = list(entries)
+    rng.shuffle(shuffled)
+    split_index = _safe_split_index(len(shuffled), train_ratio)
+    train_entries, test_entries = shuffled[:split_index], shuffled[split_index:]
+    _write_jsonl_atomic(train_path, train_entries)
+    _write_jsonl_atomic(test_path, test_entries)
 
 
 def stratified_split_and_save_annotations(
-    entries, train_path, test_path, train_ratio=0.97
+    entries, train_path, test_path, train_ratio=0.97, *, seed=None
 ):
-    """Splits annotations into stratified train and test sets by behavior and saves them to JSONL files."""
-    # Group entries by behavior
+    """Splits annotations into stratified train and test sets by behavior atomically."""
+    rng = random.Random(seed) if seed is not None else random
     behavior_groups = defaultdict(list)
     for entry in entries:
-        # Assuming the 'response' field contains the behavior label
         behavior = entry["response"]
         behavior_groups[behavior].append(entry)
 
-    # Stratified sampling for train and test sets
     train_entries, test_entries = [], []
-    for behavior, group_entries in behavior_groups.items():
-        random.shuffle(group_entries)
-        split_index = int(len(group_entries) * train_ratio)
-        train_entries.extend(group_entries[:split_index])
-        test_entries.extend(group_entries[split_index:])
+    for _behavior, group_entries in sorted(behavior_groups.items()):
+        bucket = list(group_entries)
+        rng.shuffle(bucket)
+        split_index = _safe_split_index(len(bucket), train_ratio)
+        train_entries.extend(bucket[:split_index])
+        test_entries.extend(bucket[split_index:])
 
-    # Save the stratified entries to JSONL files
-    with open(train_path, "w", encoding="utf-8") as f:
-        for entry in train_entries:
-            f.write(json.dumps(entry) + "\n")
-
-    with open(test_path, "w", encoding="utf-8") as f:
-        for entry in test_entries:
-            f.write(json.dumps(entry) + "\n")
+    _write_jsonl_atomic(train_path, train_entries)
+    _write_jsonl_atomic(test_path, test_entries)
 
 
 def stratified_interleaved_split_and_save_annotations(
-    entries, train_path, test_path, train_ratio=0.97
+    entries, train_path, test_path, train_ratio=0.97, *, seed=None
 ):
-    """Splits annotations into stratified, interleaved train and test sets by behavior and saves them to JSONL files."""
-    # Group entries by behavior
+    """Splits annotations into stratified, interleaved train and test sets atomically."""
+    rng = random.Random(seed) if seed is not None else random
     behavior_groups = defaultdict(list)
     for entry in entries:
-        # Assuming the 'response' field contains the behavior label
         behavior = entry["response"]
         behavior_groups[behavior].append(entry)
 
-    # Initialize lists for train and test entries
     train_entries, test_entries = [], []
+    for _behavior, group_entries in sorted(behavior_groups.items()):
+        bucket = list(group_entries)
+        rng.shuffle(bucket)
+        split_index = _safe_split_index(len(bucket), train_ratio)
+        train_entries.append(bucket[:split_index])
+        test_entries.append(bucket[split_index:])
 
-    # Stratified sampling with interleaving
-    for behavior, group_entries in behavior_groups.items():
-        random.shuffle(group_entries)  # Shuffle within each behavior group
-        split_index = int(len(group_entries) * train_ratio)
-        train_entries.append(group_entries[:split_index])
-        test_entries.append(group_entries[split_index:])
+    interleaved_train = [
+        entry
+        for entry in itertools.chain.from_iterable(
+            itertools.zip_longest(*train_entries)
+        )
+        if entry is not None
+    ]
+    interleaved_test = [
+        entry
+        for entry in itertools.chain.from_iterable(itertools.zip_longest(*test_entries))
+        if entry is not None
+    ]
 
-    # Interleave entries from each behavior group
-    interleaved_train = list(
-        itertools.chain.from_iterable(itertools.zip_longest(*train_entries))
-    )
-    interleaved_test = list(
-        itertools.chain.from_iterable(itertools.zip_longest(*test_entries))
-    )
-
-    # Remove None entries introduced by zip_longest
-    interleaved_train = [entry for entry in interleaved_train if entry is not None]
-    interleaved_test = [entry for entry in interleaved_test if entry is not None]
-
-    # Save the interleaved entries to JSONL files
-    with open(train_path, "w", encoding="utf-8") as f:
-        for entry in interleaved_train:
-            f.write(json.dumps(entry) + "\n")
-
-    with open(test_path, "w", encoding="utf-8") as f:
-        for entry in interleaved_test:
-            f.write(json.dumps(entry) + "\n")
+    _write_jsonl_atomic(train_path, interleaved_train)
+    _write_jsonl_atomic(test_path, interleaved_test)
 
 
 def process_dataset():
     """Processes the entire dataset and creates stratified interleaved train/test JSONL files."""
     all_entries = []
-    for subdir in os.listdir(BASE_FOLDER):
+    for subdir in sorted(os.listdir(BASE_FOLDER)):
         subdir_path = os.path.join(BASE_FOLDER, subdir)
         if os.path.isdir(subdir_path):
-            for file in os.listdir(subdir_path):
-                if file.endswith(".csv"):
+            for file in sorted(os.listdir(subdir_path)):
+                if file.lower().endswith(".csv"):
                     csv_path = os.path.join(subdir_path, file)
-                    video_file_path = csv_path.replace(".csv", ".mpg")
+                    video_file_path = str(Path(csv_path).with_suffix(".mpg"))
                     if os.path.exists(video_file_path):
                         entries = process_video_file(csv_path, video_file_path)
                         all_entries.extend(entries)

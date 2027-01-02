@@ -1,7 +1,12 @@
+from __future__ import annotations
+
 import json
+import math
 from pathlib import Path
-import numpy as np
-from typing import Dict
+from typing import Any, Dict, Optional
+
+from annolid.datasets._utils import sanitize_filename_component
+from annolid.utils.atomic_io import atomic_write_json
 
 
 class CalMS21ToLabelme:
@@ -29,7 +34,7 @@ class CalMS21ToLabelme:
             "right_hip",
             "tail_base",
         ]
-        self.video_name = None
+        self.video_name: Optional[str] = None
         self.behavior_mapping = {
             0: "attack",
             1: "investigation",
@@ -37,69 +42,117 @@ class CalMS21ToLabelme:
             3: "other",
         }
 
-    def convert(self):
+    def convert(self) -> None:
         """Convert CalMS21 JSON to LabelMe format."""
-        # Load CalMS21 JSON
         with open(self.calms21_json_path, encoding="utf-8") as f:
             calms21_data = json.load(f)
 
-        # Process each video
+        multi_annotator = isinstance(calms21_data, dict) and len(calms21_data) > 1
         for annotator_id, videos in calms21_data.items():
+            if not isinstance(videos, dict):
+                continue
+            safe_ann = sanitize_filename_component(annotator_id, fallback="annotator")
             for video_path, video_data in videos.items():
-                # Create output directory for this video
-                video_name = Path(video_path).name
+                if not isinstance(video_data, dict):
+                    continue
+                raw_name = Path(str(video_path).replace("\\", "/")).name
+                safe_video = sanitize_filename_component(raw_name, fallback="video")
+                video_name = (
+                    f"{safe_ann}_{safe_video}" if multi_annotator else safe_video
+                )
                 self.video_name = video_name
                 video_dir = self.output_dir / video_name
                 video_dir.mkdir(parents=True, exist_ok=True)
 
-                keypoints = video_data.get("keypoints", [])
-                scores = video_data.get("scores", [])
-                annotations = video_data.get("annotations", [])
+                keypoints = video_data.get("keypoints") or []
+                scores = video_data.get("scores")
+                annotations = video_data.get("annotations") or []
+                metadata = video_data.get("metadata") or {}
 
-                # Process each frame
-                for frame_idx, (frame_keypoints, frame_scores) in enumerate(
-                    zip(keypoints, scores)
-                ):
+                for frame_idx, frame_keypoints in enumerate(keypoints):
+                    frame_scores = (
+                        scores[frame_idx]
+                        if isinstance(scores, list) and frame_idx < len(scores)
+                        else None
+                    )
+                    behavior_id = (
+                        annotations[frame_idx]
+                        if isinstance(annotations, list)
+                        and frame_idx < len(annotations)
+                        else None
+                    )
                     labelme_json = self._create_labelme_json(
                         frame_keypoints,
                         frame_scores,
-                        annotations[frame_idx] if annotations else None,
-                        video_data.get("metadata", {}),
+                        behavior_id,
+                        metadata,
                         frame_idx,
                     )
-
-                    # Save LabelMe JSON atomically
-                    from annolid.utils.atomic_io import atomic_write_json
-
                     json_path = video_dir / f"{self.video_name}_{frame_idx:09d}.json"
-                    atomic_write_json(json_path, labelme_json, indent=2)
+                    atomic_write_json(
+                        json_path, labelme_json, indent=2, allow_nan=False
+                    )
+
+    def _resolve_behavior_name(
+        self, behavior_id: Any, metadata: Optional[Dict[str, Any]]
+    ) -> str:
+        if isinstance(metadata, dict):
+            vocab = metadata.get("vocab")
+            if isinstance(vocab, dict):
+                for name, idx in vocab.items():
+                    if idx == behavior_id:
+                        return str(name)
+        return self.behavior_mapping.get(behavior_id, "unknown")
 
     def _create_labelme_json(
         self,
-        frame_keypoints: np.ndarray,
-        frame_scores: np.ndarray,
-        behavior_id: int = None,
-        metadata: Dict = None,
+        frame_keypoints: Any,
+        frame_scores: Any = None,
+        behavior_id: Any = None,
+        metadata: Optional[Dict[str, Any]] = None,
         frame_idx: int = 0,
-    ) -> Dict:
+    ) -> Dict[str, Any]:
         """Create LabelMe JSON for a single frame."""
         shapes = []
+        n_mice = min(2, len(frame_keypoints)) if frame_keypoints is not None else 0
 
-        # Process each mouse (0: resident/black, 1: intruder/white)
-        for mouse_idx in range(2):
+        for mouse_idx in range(n_mice):
             mouse_name = "resident" if mouse_idx == 0 else "intruder"
+            mouse_kpts = frame_keypoints[mouse_idx]
+            if len(mouse_kpts) < 2:
+                continue
+            xs_row, ys_row = mouse_kpts[0], mouse_kpts[1]
+            mouse_scores = (
+                frame_scores[mouse_idx]
+                if frame_scores is not None and mouse_idx < len(frame_scores)
+                else None
+            )
 
-            # Add keypoints for each body part
             for part_idx, part_name in enumerate(self.body_parts):
-                x, y = (
-                    frame_keypoints[mouse_idx][0][part_idx],
-                    frame_keypoints[mouse_idx][1][part_idx],
-                )
-                confidence = frame_scores[mouse_idx][part_idx]
+                if part_idx >= len(xs_row) or part_idx >= len(ys_row):
+                    continue
+                try:
+                    x = float(xs_row[part_idx])
+                    y = float(ys_row[part_idx])
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    continue
+
+                confidence = 1.0
+                if mouse_scores is not None and part_idx < len(mouse_scores):
+                    raw_conf = mouse_scores[part_idx]
+                    if raw_conf is not None:
+                        try:
+                            parsed_conf = float(raw_conf)
+                            if math.isfinite(parsed_conf):
+                                confidence = parsed_conf
+                        except (TypeError, ValueError):
+                            pass
 
                 shape = {
                     "label": f"{mouse_name}_{part_name}",
-                    "points": [[float(x), float(y)]],
+                    "points": [[x, y]],
                     "group_id": mouse_idx,
                     "shape_type": "point",
                     "flags": {},
@@ -108,11 +161,14 @@ class CalMS21ToLabelme:
                 }
                 shapes.append(shape)
 
+        behavior_flags = (
+            {self._resolve_behavior_name(behavior_id, metadata): True}
+            if behavior_id is not None
+            else {}
+        )
         return {
             "version": "5.5.0",
-            "flags": {self.behavior_mapping.get(behavior_id, "unknown"): True}
-            if behavior_id is not None
-            else {},
+            "flags": behavior_flags,
             "shapes": shapes,
             "imagePath": "",
             "imageData": None,

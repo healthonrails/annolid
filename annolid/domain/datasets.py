@@ -5,10 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from annolid.datasets.labelme_collection import CollectedPair as CollectedPair
+
+@dataclass(frozen=True)
+class CollectedPair:
+    source_json: Path
+    source_image: Path
+    dest_json: Path
+    dest_image: Path
 
 
 @dataclass
@@ -42,10 +46,6 @@ class DeepLabCutTrainingImportConfig:
     recursive: bool = True
 
 
-_EXPORTS = {
-    "CollectedPair": "annolid.datasets.labelme_collection",
-}
-
 _COMPAT_LAZY_EXPORTS = {
     # Kept lazy and excluded from __all__ so ``from annolid.domain.datasets import *``
     # stays lean-install safe without pulling optional PyTorch/OpenCV dependencies.
@@ -62,7 +62,7 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    module_name = _EXPORTS.get(name) or _COMPAT_LAZY_EXPORTS.get(name)
+    module_name = _COMPAT_LAZY_EXPORTS.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module = import_module(module_name)

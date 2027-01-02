@@ -14,7 +14,7 @@ def load_jsonl(file_path: str) -> List[Dict[str, Any]]:
     """
     try:
         with open(file_path, "r", encoding="utf-8") as file:
-            return [json.loads(line) for line in file]
+            return [json.loads(line) for line in file if line.strip()]
     except FileNotFoundError:
         print(f"Error: File not found at {file_path}")
         return []
@@ -33,9 +33,11 @@ def transform_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     Returns:
         Dict[str, Any]: Transformed data entry with <video> token.
     """
+    query = str(entry.get("query") or "")
+    content = query if query.lstrip().startswith("<video>") else f"<video> {query}"
     return {
         "messages": [
-            {"content": f"<video> {entry['query']}", "role": "user"},
+            {"content": content, "role": "user"},
             {"content": entry["response"], "role": "assistant"},
         ],
         "videos": entry["videos"],

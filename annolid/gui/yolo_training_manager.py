@@ -70,6 +70,7 @@ class YOLOTrainingManager(BaseTrainingManager):
         super().__init__(window)
         self._temp_dataset_dirs: List[Path] = []
         self._prepared_bundles: Dict[Path, PreparedYOLODataset] = {}
+        self._prepared_meta: Dict[Path, Tuple[str, Optional[str]]] = {}
         self._active_jobs: List[Tuple[QtCore.QThread, FlexibleWorker, str]] = []
         self._process_lock = threading.Lock()
         self._active_process: Any = None
@@ -104,6 +105,21 @@ class YOLOTrainingManager(BaseTrainingManager):
             )
             return None
 
+        normalized_temp_configs: List[Path] = []
+        for cfg_p in prepared.temp_configs:
+            try:
+                norm_cfg = Path(cfg_p).expanduser().resolve()
+            except OSError:
+                norm_cfg = Path(cfg_p)
+            normalized_temp_configs.append(norm_cfg)
+        prepared.temp_configs = normalized_temp_configs
+
+        # Release any superseded staging bundle created for the same input config.
+        raw_source_key = str(Path(config_file).expanduser().resolve())
+        for prev_key, (prev_src, _prev_task) in list(self._prepared_meta.items()):
+            if prev_src == raw_source_key:
+                self._release_prepared_bundle(str(prev_key))
+
         self._temp_configs.extend(prepared.temp_configs)
         self._temp_dataset_dirs.extend(prepared.temp_dataset_dirs)
         try:
@@ -111,7 +127,40 @@ class YOLOTrainingManager(BaseTrainingManager):
         except OSError:
             key = prepared.data_yaml
         self._prepared_bundles[key] = prepared
-        return str(prepared.data_yaml)
+        self._prepared_meta[key] = (raw_source_key, expected_task)
+        return str(key)
+
+    def _resolve_config_for_task(
+        self,
+        data_config_path: str,
+        *,
+        expected_task: Optional[str],
+    ) -> Optional[str]:
+        config_path = Path(data_config_path).expanduser().resolve()
+        prepared_meta = self._prepared_meta.get(config_path)
+        bundle = self._prepared_bundles.get(config_path)
+        requires_strict_task = bool(bundle is not None and bundle.temp_dataset_dirs)
+        if prepared_meta is None:
+            task_matches = True
+        elif expected_task is None:
+            task_matches = True
+        elif requires_strict_task:
+            task_matches = prepared_meta[1] == expected_task
+        else:
+            task_matches = prepared_meta[1] in (None, expected_task)
+        if config_path in self._temp_configs and task_matches:
+            return str(config_path)
+        reprepare_src = (
+            prepared_meta[0]
+            if prepared_meta is not None and not task_matches
+            else str(config_path)
+        )
+        if prepared_meta is not None and not task_matches:
+            self._release_prepared_bundle(str(config_path))
+        return self.prepare_data_config(
+            reprepare_src,
+            expected_task=expected_task,
+        )
 
     def start_training(
         self,
@@ -179,17 +228,13 @@ class YOLOTrainingManager(BaseTrainingManager):
             yolo_model_file,
             model_path=model_path,
         )
-        config_path = Path(data_config_path).expanduser().resolve()
-        if config_path not in self._temp_configs:
-            prepared_cfg = self.prepare_data_config(
-                str(config_path),
-                expected_task=expected_task,
-            )
-            if not prepared_cfg:
-                return False
-            data_config_path = prepared_cfg
-        else:
-            data_config_path = str(config_path)
+        resolved_cfg = self._resolve_config_for_task(
+            data_config_path,
+            expected_task=expected_task,
+        )
+        if not resolved_cfg:
+            return False
+        data_config_path = resolved_cfg
 
         from annolid.yolo import resolve_weight_path, resolve_yolo_device
         from annolid.yolo.ultralytics_cli import (
@@ -718,6 +763,7 @@ class YOLOTrainingManager(BaseTrainingManager):
         except OSError:
             key = Path(data_config_path)
 
+        self._prepared_meta.pop(key, None)
         bundle = self._prepared_bundles.pop(key, None)
         if bundle is not None:
             for cfg in list(bundle.temp_configs):

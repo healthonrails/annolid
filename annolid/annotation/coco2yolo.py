@@ -9,7 +9,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
-from annolid.utils.atomic_io import atomic_write_text
+from annolid.datasets._utils import probe_image_size
+from annolid.utils.atomic_io import atomic_write_text, install_file
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +116,57 @@ def _extract_segmentation_polygon(seg: Any) -> List[Tuple[float, float]]:
     return _merge_multi_segment(segments)
 
 
+def _polygon_area(pts: List[Tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    acc = 0.0
+    for idx in range(len(pts)):
+        x1, y1 = pts[idx]
+        x2, y2 = pts[(idx + 1) % len(pts)]
+        acc += x1 * y2 - x2 * y1
+    return abs(acc) * 0.5
+
+
+def _resolve_coco_image_file(
+    rel_path: Path,
+    *,
+    json_parent: Path,
+    images_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve a validated relative COCO ``file_name`` inside allowed dataset image roots."""
+    candidate_roots: List[Path] = []
+    if images_dir is not None:
+        candidate_roots.append(images_dir)
+    candidate_roots.append(json_parent)
+    sibling_images = (json_parent.parent / "images").resolve()
+    if sibling_images.is_dir():
+        candidate_roots.append(sibling_images)
+
+    seen_roots: set[Path] = set()
+    for root in candidate_roots:
+        resolved_root = root.resolve()
+        if resolved_root in seen_roots:
+            continue
+        seen_roots.add(resolved_root)
+        candidate = (resolved_root / rel_path).resolve()
+        try:
+            candidate.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"COCO image file_name escapes dataset directory: {rel_path.as_posix()!r}"
+            ) from exc
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def create_dataset(
     json_file="annotation.json",
     results_dir="yolo_dataset",
     dataset_type="train",
     class_id=None,
     is_segmentation: bool | str | None = False,
+    images_dir: str | Path | None = None,
 ):
     r"""Convert a COCO format JSON annotation split to YOLO detection or segmentation format.
 
@@ -156,10 +202,26 @@ def create_dataset(
     results_root = Path(results_dir).expanduser().resolve()
     json_path = Path(json_file).expanduser().resolve()
     img_file_path = json_path.parent
+    resolved_images_dir = (
+        Path(images_dir).expanduser().resolve() if images_dir is not None else None
+    )
     if results_root == img_file_path or results_root in img_file_path.parents:
         raise ValueError(
             f"Refusing to write YOLO dataset into COCO source directory or ancestor: {results_root}"
         )
+    if resolved_images_dir is not None and (
+        results_root == resolved_images_dir
+        or results_root in resolved_images_dir.parents
+    ):
+        raise ValueError(
+            f"Refusing to write YOLO dataset into COCO images directory or ancestor: {results_root}"
+        )
+
+    # Validate input COCO JSON before removing any existing split outputs.
+    with json_path.open("r", encoding="utf-8") as jf:
+        data = json.load(jf)
+    if not isinstance(data, dict):
+        raise ValueError(f"COCO JSON must contain an object: {json_path}")
 
     images_path = results_root / safe_split / "images"
     labels_path = results_root / safe_split / "labels"
@@ -170,11 +232,6 @@ def create_dataset(
             shutil.rmtree(stale_dir)
     images_path.mkdir(parents=True, exist_ok=True)
     labels_path.mkdir(parents=True, exist_ok=True)
-
-    with json_path.open("r", encoding="utf-8") as jf:
-        data = json.load(jf)
-    if not isinstance(data, dict):
-        raise ValueError(f"COCO JSON must contain an object: {json_path}")
 
     # Load existing data.yaml names BEFORE assigning category indices so multi-split
     # conversions keep class IDs aligned even when splits contain different subsets.
@@ -194,18 +251,36 @@ def create_dataset(
 
     categories: List[str] = []
     name_to_idx: Dict[str, int] = {}
-    if isinstance(existing_payload.get("names"), list) and existing_payload["names"]:
-        for existing_name in existing_payload["names"]:
+    existing_names_raw = existing_payload.get("names")
+    if isinstance(existing_names_raw, list) and existing_names_raw:
+        for existing_name in existing_names_raw:
             ename = str(existing_name)
-            name_to_idx[ename] = len(categories)
-            categories.append(ename)
+            if ename not in name_to_idx:
+                name_to_idx[ename] = len(categories)
+                categories.append(ename)
+    elif isinstance(existing_names_raw, dict) and existing_names_raw:
+
+        def _sort_name_key(item: Tuple[Any, Any]) -> Tuple[int, Any]:
+            try:
+                return (0, int(item[0]))
+            except (TypeError, ValueError):
+                return (1, str(item[0]))
+
+        for _k, existing_name in sorted(existing_names_raw.items(), key=_sort_name_key):
+            ename = str(existing_name)
+            if ename not in name_to_idx:
+                name_to_idx[ename] = len(categories)
+                categories.append(ename)
 
     cat_id_to_idx: Dict[int, int] = {}
     excluded_category_ids: set[int] = set()
     for c in raw_cats:
         if "id" not in c:
             continue
-        cid = int(c["id"])
+        try:
+            cid = int(c["id"])
+        except (TypeError, ValueError):
+            continue
         cname = str(c.get("name") or "")
         if cid == 0 and cname.strip().lower() in _BACKGROUND_CATEGORY_NAMES:
             excluded_category_ids.add(cid)
@@ -219,11 +294,11 @@ def create_dataset(
                 cat_id_to_idx[cid] = idx_new
                 categories.append(cname)
 
-    # Pre-index annotations by image_id in O(M) rather than scanning O(N*M).
-    ann_by_image: Dict[Any, List[Dict[str, Any]]] = {}
+    # Pre-index annotations by normalized string image_id in O(M) rather than scanning O(N*M).
+    ann_by_image: Dict[str, List[Dict[str, Any]]] = {}
     for ann in data.get("annotations") or []:
-        if isinstance(ann, dict) and "image_id" in ann:
-            ann_by_image.setdefault(ann["image_id"], []).append(ann)
+        if isinstance(ann, dict) and ann.get("image_id") is not None:
+            ann_by_image.setdefault(str(ann["image_id"]), []).append(ann)
 
     images_list = [img for img in (data.get("images") or []) if isinstance(img, dict)]
     stem_counts: Dict[str, int] = {}
@@ -242,15 +317,13 @@ def create_dataset(
         img_id = img.get("id")
 
         rel_path = _validate_coco_image_relpath(str(file_name))
-        src_img_path = (img_file_path / rel_path).resolve()
-        try:
-            src_img_path.relative_to(img_file_path)
-        except ValueError as exc:
-            raise ValueError(
-                f"COCO image file_name escapes dataset directory: {file_name!r}"
-            ) from exc
-        if not src_img_path.is_file():
-            logger.warning("Skipping missing COCO image file: %s", src_img_path)
+        src_img_path = _resolve_coco_image_file(
+            rel_path,
+            json_parent=img_file_path,
+            images_dir=resolved_images_dir,
+        )
+        if src_img_path is None:
+            logger.warning("Skipping missing COCO image file: %s", file_name)
             continue
 
         img_width = img.get("width")
@@ -260,18 +333,16 @@ def create_dataset(
             h_val = float(img_height) if img_height is not None else 0.0
         except (TypeError, ValueError):
             w_val, h_val = 0.0, 0.0
+        if not (math.isfinite(w_val) and math.isfinite(h_val)):
+            w_val, h_val = 0.0, 0.0
         if w_val <= 0.0 or h_val <= 0.0:
-            try:
-                from PIL import Image, ImageOps
-
-                with Image.open(src_img_path) as pil:
-                    pil_t = ImageOps.exif_transpose(pil)
-                    w_val, h_val = float(pil_t.size[0]), float(pil_t.size[1])
-            except Exception:
+            probed = probe_image_size(src_img_path)
+            if probed is None:
                 logger.warning(
                     "Skipping COCO image with invalid dimensions: %s", src_img_path
                 )
                 continue
+            w_val, h_val = float(probed[0]), float(probed[1])
         if w_val <= 0.0 or h_val <= 0.0:
             continue
 
@@ -305,10 +376,10 @@ def create_dataset(
             raise ValueError(
                 f"Refusing to write image outside output directory: {dst_img_path}"
             )
-        shutil.copy2(src_img_path, dst_img_path)
+        install_file(src_img_path, dst_img_path, mode="copy")
 
         lines: List[str] = []
-        for ann in ann_by_image.get(img_id, []):
+        for ann in ann_by_image.get(str(img_id), []):
             if ann.get("iscrowd") and det_mode:
                 continue
             raw_cat = ann.get("category_id")
@@ -335,12 +406,16 @@ def create_dataset(
             if seg and seg_mode:
                 poly_pts = _extract_segmentation_polygon(seg)
                 if len(poly_pts) >= 3:
-                    coords: List[str] = []
-                    for px, py in poly_pts:
-                        nx = min(1.0, max(0.0, px / w_val))
-                        ny = min(1.0, max(0.0, py / h_val))
-                        coords.append(f"{nx:.6f} {ny:.6f}")
-                    lines.append(f"{target_cls} {' '.join(coords)}")
+                    clamped_pts = [
+                        (
+                            min(1.0, max(0.0, px / w_val)),
+                            min(1.0, max(0.0, py / h_val)),
+                        )
+                        for px, py in poly_pts
+                    ]
+                    if _polygon_area(clamped_pts) > 1e-9:
+                        coords = [f"{nx:.6f} {ny:.6f}" for nx, ny in clamped_pts]
+                        lines.append(f"{target_cls} {' '.join(coords)}")
             elif det_mode and ann.get("bbox"):
                 box = xywh2cxcywh(ann["bbox"], (w_val, h_val))
                 if box is not None:
@@ -379,8 +454,14 @@ def create_dataset(
                 yaml_payload[sp] = "valid/images"
             elif sp == "val" and (results_root / "validation" / "images").is_dir():
                 yaml_payload[sp] = "validation/images"
-            elif (results_root / sp / "images").is_dir() or sp in ("train", "val"):
+            elif (results_root / sp / "images").is_dir():
                 yaml_payload[sp] = f"{sp}/images"
+    # Keep Ultralytics-compatible train/val keys pointing at an existing split when
+    # only one split has been materialized so far.
+    if "train" not in yaml_payload and "val" in yaml_payload:
+        yaml_payload["train"] = yaml_payload["val"]
+    if "val" not in yaml_payload and "train" in yaml_payload:
+        yaml_payload["val"] = yaml_payload["train"]
     yaml_payload["nc"] = len(names)
     yaml_payload["names"] = names
 

@@ -5,10 +5,12 @@ import argparse
 import logging
 import math
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-import pandas as pd
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from annolid.datasets.polygon_utils import (
     behavior_label,
@@ -23,6 +25,7 @@ from annolid.datasets.polygon_utils import (
     resample_polygon,
 )
 from annolid.infrastructure import iter_dual_source_frame_records
+from annolid.utils.atomic_io import atomic_write_dataframe_csv
 from annolid.utils.logger import logger
 
 EXPECTED_LABELS: Tuple[str, str] = ("intruder", "resident")
@@ -44,10 +47,42 @@ def _load_tracking_csv(csv_path: Path, video_name: str) -> Optional[pd.DataFrame
         )
         return None
     try:
+        import pandas as pd
+
         return pd.read_csv(csv_path)
     except Exception as exc:  # pragma: no cover - defensive
         logger.error("Error loading tracking CSV '%s': %s", csv_path, exc)
         return None
+
+
+def _build_motion_index_lookup(
+    df_track: Optional[pd.DataFrame],
+    video_name: str,
+) -> Dict[Tuple[int, str], float]:
+    """Pre-index tracking DataFrame into ``(frame_number, instance_name) -> motion_index``."""
+    if df_track is None:
+        return {}
+    required_columns = {"frame_number", "instance_name", "motion_index"}
+    if not required_columns.issubset(df_track.columns):
+        logger.warning(
+            "Tracking CSV for '%s' is missing expected columns %s",
+            video_name,
+            required_columns,
+        )
+        return {}
+    lookup: Dict[Tuple[int, str], float] = {}
+    for fnum, inst, mval in zip(
+        df_track["frame_number"].tolist(),
+        df_track["instance_name"].tolist(),
+        df_track["motion_index"].tolist(),
+    ):
+        try:
+            key = (int(fnum), str(inst))
+        except (TypeError, ValueError):
+            continue
+        if key not in lookup:
+            lookup[key] = _sanitize_motion_index(mval)
+    return lookup
 
 
 def _sanitize_motion_index(value: object) -> float:
@@ -146,6 +181,8 @@ def create_dataset(
     data_folder: Path, num_points: int, normalize: bool = False
 ) -> pd.DataFrame:
     """Build a feature dataframe from polygon annotations and tracked motion indices."""
+    import pandas as pd
+
     records: List[Dict[str, object]] = []
     if not data_folder.is_dir():
         logger.error(
@@ -157,6 +194,7 @@ def create_dataset(
         logger.info("Processing video folder: '%s'", video_folder.name)
         tracked_csv_path = data_folder / f"{video_folder.name}_tracked.csv"
         df_track = _load_tracking_csv(tracked_csv_path, video_folder.name)
+        motion_lookup = _build_motion_index_lookup(df_track, video_folder.name)
 
         prev_distance: Optional[float] = None
         prev_frame_number: Optional[int] = None
@@ -215,34 +253,50 @@ def create_dataset(
                 if dual_frame_num is not None
                 else frame_number_from_filename(json_path)
             )
-            intruder_motion_index, resident_motion_index = resolve_motion_indices(
-                df_track, frame_number, video_folder.name
-            )
-
-            # Inter-animal distance (pixel space) between centroids.
-            dx = intruder_centroid[0] - resident_centroid[0]
-            dy = intruder_centroid[1] - resident_centroid[1]
-            inter_animal_distance = float(math.hypot(dx, dy))
-
-            # Relative velocity: positive when animals are moving towards each other.
-            if (
-                prev_distance is not None
-                and frame_number is not None
-                and prev_frame_number is not None
-            ):
-                dt = max(1, frame_number - prev_frame_number)
-                relative_velocity = float((prev_distance - inter_animal_distance) / dt)
+            if frame_number is not None and motion_lookup:
+                intruder_motion_index = motion_lookup.get(
+                    (frame_number, "intruder"), 0.0
+                )
+                resident_motion_index = motion_lookup.get(
+                    (frame_number, "resident"), 0.0
+                )
             else:
+                intruder_motion_index, resident_motion_index = 0.0, 0.0
+
+            both_present = bool(raw_intruder_points) and bool(raw_resident_points)
+            if both_present:
+                # Inter-animal distance (pixel space) between centroids.
+                dx = intruder_centroid[0] - resident_centroid[0]
+                dy = intruder_centroid[1] - resident_centroid[1]
+                inter_animal_distance = float(math.hypot(dx, dy))
+
+                # Relative velocity: positive when animals are moving towards each other.
+                if (
+                    prev_distance is not None
+                    and frame_number is not None
+                    and prev_frame_number is not None
+                    and frame_number > prev_frame_number
+                ):
+                    dt = frame_number - prev_frame_number
+                    relative_velocity = float(
+                        (prev_distance - inter_animal_distance) / dt
+                    )
+                else:
+                    relative_velocity = 0.0
+                prev_distance = inter_animal_distance
+                prev_frame_number = frame_number
+            else:
+                inter_animal_distance = float("nan")
                 relative_velocity = 0.0
-            prev_distance = inter_animal_distance
-            prev_frame_number = frame_number
+                prev_distance = None
+                prev_frame_number = None
 
             # Facing angle: angle between intruder "orientation" and vector to resident.
-            # We approximate orientation by the vector from intruder centroid to the furthest
-            # polygon vertex. This is only a coarse proxy: the furthest point may correspond
-            # to tail, limbs, or cable artifacts rather than the head, especially under
-            # occlusion or segmentation noise.
-            if raw_intruder_points and inter_animal_distance > 0:
+            if (
+                both_present
+                and math.isfinite(inter_animal_distance)
+                and inter_animal_distance > 0
+            ):
                 pts = np.asarray(raw_intruder_points, dtype=float)
                 centroid_arr = np.asarray(intruder_centroid, dtype=float)
                 offsets = pts - centroid_arr
@@ -355,16 +409,18 @@ def main() -> None:
     test_csv = output_folder / "test_dataset.csv"
 
     try:
-        train_df.to_csv(train_csv, index=False)
+        atomic_write_dataframe_csv(train_csv, train_df, index=False)
         logger.info("Train dataset saved to '%s'.", train_csv)
     except Exception as exc:
         logger.error("Error saving train dataset to '%s': %s", train_csv, exc)
+        raise SystemExit(1) from exc
 
     try:
-        test_df.to_csv(test_csv, index=False)
+        atomic_write_dataframe_csv(test_csv, test_df, index=False)
         logger.info("Test dataset saved to '%s'.", test_csv)
     except Exception as exc:
         logger.error("Error saving test dataset to '%s': %s", test_csv, exc)
+        raise SystemExit(1) from exc
 
     logger.info("Dataset creation completed.")
 

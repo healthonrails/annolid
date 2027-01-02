@@ -5,7 +5,6 @@ import json
 import random
 import re
 import shutil
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -13,16 +12,18 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 import yaml
-import torch
 
+from annolid.datasets._utils import (
+    balanced_group_split_keys,
+    make_private_tempdir,
+    probe_image_size,
+)
 from annolid.segmentation.dino_kpseg.cli_utils import parse_layers
-from annolid.segmentation.dino_kpseg.data import (
+from annolid.segmentation.dino_kpseg.dataset_specs import (
     _image_to_label_path,
     _image_to_labelme_path,
     _labelme_keypoint_instances_dict_from_payload,
     _parse_yolo_pose_line,
-    DinoKPSEGPoseDataset,
-    build_extractor,
     load_coco_pose_spec,
     load_labelme_pose_spec,
     load_yolo_pose_spec,
@@ -34,6 +35,7 @@ from annolid.segmentation.dino_kpseg.format_utils import (
 )
 from annolid.segmentation.dino_kpseg.keypoints import infer_left_right_pairs
 from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.atomic_io import atomic_write_text
 
 
 @dataclass
@@ -243,13 +245,13 @@ def audit_yolo_pose_dataset(
                 continue
 
             try:
-                pil = Image.open(image_path)
-                pil = ImageOps.exif_transpose(pil.convert("RGB"))
-                width, height = pil.size
+                width, height = probe_image_size(image_path)
             except Exception:
                 width, height = 0, 0
 
-            valid_instances = 0
+            parsed_instances: List[
+                Tuple[int, int, Tuple[float, float, float, float], np.ndarray]
+            ] = []
             for line_idx, line in enumerate(lines):
                 tokens = str(line).strip().split()
                 if not tokens:
@@ -266,8 +268,21 @@ def audit_yolo_pose_dataset(
                         limit=max_issue_examples,
                     )
                     continue
+                parsed_instances.append((line_idx, cls, bbox, kpts))
 
-                valid_instances += 1
+            valid_instances = len(parsed_instances)
+            image_mode_norm = str(instance_mode or "auto").strip().lower()
+            if image_mode_norm == "auto":
+                image_mode_norm = "per_instance" if valid_instances > 1 else "union"
+
+            def _kpt_vis(kpts_arr: np.ndarray, k_idx: int) -> float:
+                if int(spec.kpt_dims) >= 3:
+                    return float(kpts_arr[k_idx, 2])
+                xk_val = float(kpts_arr[k_idx, 0])
+                yk_val = float(kpts_arr[k_idx, 1])
+                return 0.0 if (abs(xk_val) <= 1e-9 and abs(yk_val) <= 1e-9) else 2.0
+
+            for line_idx, cls, bbox, kpts in parsed_instances:
                 x, y, w, h = bbox
                 line_bbox_oob = False
                 line_kpt_oob = False
@@ -318,7 +333,7 @@ def audit_yolo_pose_dataset(
                         continue
                     xk = float(kpts[k, 0])
                     yk = float(kpts[k, 1])
-                    v = float(kpts[k, 2]) if int(spec.kpt_dims) >= 3 else 2.0
+                    v = _kpt_vis(kpts, k)
                     if v <= 0:
                         stats.missing += 1
                         continue
@@ -342,8 +357,8 @@ def audit_yolo_pose_dataset(
                     for li, ri in lr_pairs:
                         if li >= kpts.shape[0] or ri >= kpts.shape[0]:
                             continue
-                        lv = float(kpts[li, 2]) if int(spec.kpt_dims) >= 3 else 2.0
-                        rv = float(kpts[ri, 2]) if int(spec.kpt_dims) >= 3 else 2.0
+                        lv = _kpt_vis(kpts, li)
+                        rv = _kpt_vis(kpts, ri)
                         if lv <= 0 or rv <= 0:
                             continue
                         lx = float(kpts[li, 0]) * float(width)
@@ -367,10 +382,7 @@ def audit_yolo_pose_dataset(
                                     }
                                 )
 
-                mode_norm = str(instance_mode or "auto").strip().lower()
-                if mode_norm == "auto":
-                    mode_norm = "per_instance" if valid_instances > 1 else "union"
-                if mode_norm == "per_instance" and width > 0 and height > 0:
+                if image_mode_norm == "per_instance" and width > 0 and height > 0:
                     cx = float(x)
                     cy = float(y)
                     half_w = float(w) * float(bbox_scale) / 2.0
@@ -382,7 +394,7 @@ def audit_yolo_pose_dataset(
                     for k in range(int(spec.kpt_count)):
                         if k >= kpts.shape[0]:
                             continue
-                        v = float(kpts[k, 2]) if int(spec.kpt_dims) >= 3 else 2.0
+                        v = _kpt_vis(kpts, k)
                         if v <= 0:
                             continue
                         visible_in_crop += 1
@@ -537,9 +549,7 @@ def audit_labelme_pose_dataset(
                 h, w = 0, 0
             if h <= 0 or w <= 0:
                 try:
-                    pil = Image.open(image_path)
-                    pil = ImageOps.exif_transpose(pil.convert("RGB"))
-                    w, h = pil.size
+                    w, h = probe_image_size(image_path)
                 except Exception:
                     h, w = 0, 0
 
@@ -548,6 +558,7 @@ def audit_labelme_pose_dataset(
                 keypoint_names=list(spec.keypoint_names),
                 kpt_dims=int(spec.kpt_dims),
                 image_hw=(int(h), int(w)),
+                label_path=Path(json_path),
             )
             if not instances:
                 _issue_add(
@@ -573,10 +584,11 @@ def audit_labelme_pose_dataset(
                 for k in range(int(spec.kpt_count)):
                     stats = audit.keypoint_stats[int(k)]
                     v = float(kpts[k, 2])
-                    stats.present += 1
                     if v <= 0:
                         stats.missing += 1
-                    elif v >= 2:
+                        continue
+                    stats.present += 1
+                    if v >= 2:
                         stats.visible += 1
                     else:
                         stats.occluded += 1
@@ -659,14 +671,14 @@ def log_dataset_health(
     rng.shuffle(images)
     images = images[: max(1, int(max_images))]
 
-    rendered: List[np.ndarray] = []
+    rendered: List[Image.Image] = []
     for image_path in images:
         label_path = _image_to_label_path(Path(image_path))
         if not label_path.exists():
             continue
         try:
-            pil = Image.open(image_path)
-            pil = ImageOps.exif_transpose(pil.convert("RGB"))
+            with Image.open(image_path) as raw_pil:
+                pil = ImageOps.exif_transpose(raw_pil.convert("RGB"))
         except Exception:
             continue
         try:
@@ -696,10 +708,19 @@ def log_dataset_health(
                     outline=color,
                     width=2,
                 )
-        rendered.append(np.array(pil, dtype=np.uint8, copy=True))
+        rendered.append(pil)
 
     if rendered:
-        arr = np.stack(rendered, axis=0)  # NHWC
+        target_size = rendered[0].size
+        arrays = [
+            np.array(
+                im if im.size == target_size else im.resize(target_size),
+                dtype=np.uint8,
+                copy=True,
+            )
+            for im in rendered
+        ]
+        arr = np.stack(arrays, axis=0)  # NHWC
         arr = arr.astype(np.float32) / 255.0
         arr = np.transpose(arr, (0, 3, 1, 2))
         tb_writer.add_images(f"{tag_prefix}/{split_name}/samples", arr, global_step=0)
@@ -774,38 +795,69 @@ def stratified_split(
         key = _group_key_from_path(Path(path), group_by=group_by, regex=group_regex)
         groups.setdefault(key, []).append(Path(path))
 
-    rng = random.Random(int(seed))
-    keys = list(groups.keys())
-    rng.shuffle(keys)
-
-    target_val = max(1, int(round(float(val_size) * len(all_images))))
     val: List[Path] = []
     train: List[Path] = []
-    for key in keys:
-        bucket = groups[key]
-        if len(val) < target_val:
-            val.extend(bucket)
+    if len(groups) >= 2:
+        train_keys, val_keys, _test_keys = balanced_group_split_keys(
+            {k: len(v) for k, v in groups.items()},
+            val_size=float(val_size),
+            test_size=0.0,
+            seed=int(seed),
+        )
+        for key in train_keys:
+            train.extend(groups[key])
+        for key in val_keys:
+            val.extend(groups[key])
+    else:
+        # Single-group dataset (e.g., flat images/train): split images without emptying train.
+        unique_imgs = sorted(set(all_images))
+        rng = random.Random(int(seed))
+        rng.shuffle(unique_imgs)
+        if len(unique_imgs) <= 1 or float(val_size) <= 0.0:
+            train = unique_imgs
         else:
-            train.extend(bucket)
+            val_n = max(
+                1,
+                min(
+                    len(unique_imgs) - 1, int(round(float(val_size) * len(unique_imgs)))
+                ),
+            )
+            val = unique_imgs[:val_n]
+            train = unique_imgs[val_n:]
 
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     train_list = output_dir / "train.txt"
     val_list = output_dir / "val.txt"
-    train_list.write_text(
+    atomic_write_text(
+        train_list,
         "\n".join(str(p.resolve()) for p in sorted(set(train))),
         encoding="utf-8",
     )
-    val_list.write_text(
+    atomic_write_text(
+        val_list,
         "\n".join(str(p.resolve()) for p in sorted(set(val))),
         encoding="utf-8",
     )
 
-    payload = yaml.safe_load(Path(data_yaml).read_text(encoding="utf-8")) or {}
+    src_yaml = Path(data_yaml).expanduser().resolve()
+    payload = yaml.safe_load(src_yaml.read_text(encoding="utf-8")) or {}
+    payload = dict(payload) if isinstance(payload, dict) else {}
+    raw_root = payload.get("path")
+    resolved_src_root = (
+        (src_yaml.parent / str(raw_root)).resolve()
+        if raw_root and not Path(str(raw_root)).expanduser().is_absolute()
+        else (
+            Path(str(raw_root)).expanduser().resolve() if raw_root else src_yaml.parent
+        )
+    )
+    payload["path"] = str(resolved_src_root)
     payload["train"] = str(train_list)
     payload["val"] = str(val_list)
     split_yaml = output_dir / "data_split.yaml"
-    split_yaml.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    atomic_write_text(
+        split_yaml, yaml.safe_dump(payload, sort_keys=False), encoding="utf-8"
+    )
 
     return {
         "train_list": str(train_list),
@@ -834,6 +886,14 @@ def precompute_features(
     feature_merge: str = "concat",
 ) -> Dict[str, object]:
     """Precompute and cache DINOv3 features for a pose dataset."""
+    import torch
+
+    from annolid.segmentation.dino_kpseg.data import (
+        DinoKPSEGPoseDataset,
+        build_extractor,
+    )
+    from annolid.segmentation.dino_kpseg.data_setup import build_feature_cache_dir
+
     data_yaml = Path(data_yaml).expanduser().resolve()
     feature_merge = str(feature_merge or "concat").strip().lower()
     if feature_merge not in {"concat", "mean", "max"}:
@@ -855,12 +915,7 @@ def precompute_features(
     source_yaml = Path(data_yaml)
     if data_format_norm == "coco":
         coco_spec = load_coco_pose_spec(data_yaml)
-        temp_coco_staging = Path(
-            tempfile.mkdtemp(
-                prefix="dino_kpseg_precompute_coco_",
-                dir=tempfile.gettempdir(),
-            )
-        )
+        temp_coco_staging = make_private_tempdir(prefix="dino_kpseg_precompute_coco_")
         source_yaml = materialize_coco_pose_as_yolo(
             spec=coco_spec,
             output_dir=temp_coco_staging,
@@ -896,12 +951,15 @@ def precompute_features(
             device=(str(device).strip() if device else None),
         )
         if cache_dir is None:
-            cache_root = Path.home() / ".cache" / "annolid" / "dinokpseg" / "features"
-            fingerprint = f"{model_name}|{short_side}|{tuple(int(x) for x in layers)}"
-            digest = (
-                __import__("hashlib").sha1(fingerprint.encode("utf-8")).hexdigest()[:12]
+            cache_dir = build_feature_cache_dir(
+                cache_features=True,
+                cache_root=None,
+                model_name=str(model_name),
+                short_side=int(short_side),
+                layers=tuple(int(x) for x in layers),
+                feature_merge=str(feature_merge),
             )
-            cache_dir = cache_root / digest
+            assert cache_dir is not None
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         cache_dtype_norm = str(cache_dtype).strip().lower()
@@ -1155,11 +1213,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 source_yaml = data_yaml
                 if data_format_norm == "coco":
                     coco_spec = load_coco_pose_spec(data_yaml)
-                    temp_coco_staging = Path(
-                        tempfile.mkdtemp(
-                            prefix="dino_kpseg_audit_coco_",
-                            dir=tempfile.gettempdir(),
-                        )
+                    temp_coco_staging = make_private_tempdir(
+                        prefix="dino_kpseg_audit_coco_"
                     )
                     source_yaml = materialize_coco_pose_as_yolo(
                         spec=coco_spec,

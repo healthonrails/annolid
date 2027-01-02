@@ -22,11 +22,13 @@ import shutil
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import yaml
 
+from annolid.datasets.labelme_collection import is_non_labelme_json
 from annolid.infrastructure import (
     AnnotationStore,
     AnnotationStoreError,
     atomic_write_json,
     atomic_write_text,
+    load_labelme_json,
 )
 from annolid.services.annotation_ops import discover_annotation_stores
 from annolid.services.dataset_audit import (
@@ -40,12 +42,16 @@ from annolid.services.dataset_audit import (
     _parse_yolo_names,
     _resolve_coco_image_path,
     _resolve_yolo_split_images,
+    _strip_leading_split_dirs,
     _yolo_label_path_for_image,
     check_split_leakage,
     detect_training_dataset_format,
     infer_source_group,
 )
-from annolid.utils.annotation_store_codec import STORE_SUFFIX
+from annolid.utils.annotation_store_codec import (
+    STORE_SUFFIX,
+    _record_to_labelme_payload,
+)
 
 __all__ = [
     "GroupSplitResult",
@@ -128,6 +134,26 @@ class _DatasetSample:
     coco_image: Optional[Dict[str, Any]] = None
     coco_annotations: List[Dict[str, Any]] = field(default_factory=list)
     labelme_payload: Optional[Dict[str, Any]] = None
+    raw_image_path: Optional[str] = None
+
+
+def _normalized_rel_dedup_key(
+    path: Path,
+    *,
+    root: Optional[Path],
+    group: str,
+    fallback_name: str,
+) -> Tuple[str, str]:
+    """Build a dedup key that collapses identical cross-split samples without merging distinct subdirs."""
+    if root is not None:
+        try:
+            rel = path.resolve().relative_to(root.resolve())
+            stripped = _strip_leading_split_dirs(rel.parts)
+            if stripped:
+                return (group.lower(), "/".join(stripped).lower())
+        except (ValueError, OSError):
+            pass
+    return (group.lower(), fallback_name.lower())
 
 
 def _assign_collision_free_stems(samples: Sequence[_DatasetSample]) -> None:
@@ -327,7 +353,7 @@ def _collect_yolo_samples(
     compiled_regex: Optional[re.Pattern[str]] = None,
     allowed_roots: Optional[Sequence[Path]] = None,
 ) -> Tuple[List[_DatasetSample], int, Dict[str, Any]]:
-    yaml_path = _find_yolo_yaml(source_path)
+    yaml_path = _find_yolo_yaml(source_path, allowed_roots=allowed_roots)
     if yaml_path is not None:
         yaml_path = _enforce_allowed_read_path(
             yaml_path, allowed_roots, context="YOLO data.yaml"
@@ -390,16 +416,20 @@ def _collect_yolo_samples(
             group = infer_source_group(
                 img_path, split_root=split_root, group_regex=compiled_regex
             )
-            dedup_key = (group.lower(), img_path.name.lower())
+            dedup_key = _normalized_rel_dedup_key(
+                img_path,
+                root=split_root or dataset_root,
+                group=group,
+                fallback_name=img_path.name,
+            )
             if dedup_key in seen_keys:
                 duplicates_removed += 1
                 continue
             seen_keys.add(dedup_key)
             label_path = _yolo_label_path_for_image(img_path)
-            if label_path.is_file():
-                label_path = _enforce_allowed_read_path(
-                    label_path, allowed_roots, context=f"YOLO {split_name} label"
-                )
+            label_path = _enforce_allowed_read_path(
+                label_path, allowed_roots, context=f"YOLO {split_name} label"
+            )
             lcounts = _read_yolo_label_counts(label_path, names)
             samples.append(
                 _DatasetSample(
@@ -488,21 +518,35 @@ def _collect_labelme_samples(
     duplicates_removed = 0
 
     for json_path in sorted(source_path.rglob("*.json")):
-        if json_path.name.endswith(".idx.json") or json_path.name in {
-            "project.annolid.json",
-            "split_manifest.json",
-            "annolid_snapshot_manifest.json",
-            "metadata.json",
-            "manifest.json",
-            "config.json",
-        }:
+        if (
+            json_path.name.endswith(".idx.json")
+            or is_non_labelme_json(json_path)
+            or json_path.name
+            in {
+                "split_manifest.json",
+                "annolid_snapshot_manifest.json",
+                "metadata.json",
+                "manifest.json",
+                "config.json",
+            }
+        ):
             continue
         json_path = _enforce_allowed_read_path(
             json_path, allowed_roots, context="LabelMe JSON"
         )
+        is_stub = False
         try:
-            payload = json.loads(json_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raw_disk = json.loads(json_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(raw_disk, dict)
+                and "annotation_store" in raw_disk
+                and "shapes" not in raw_disk
+            ):
+                is_stub = True
+                payload = load_labelme_json(json_path)
+            else:
+                payload = raw_disk
+        except (AnnotationStoreError, OSError, UnicodeDecodeError, ValueError):
             continue
         if not isinstance(payload, dict) or not isinstance(payload.get("shapes"), list):
             continue
@@ -533,12 +577,18 @@ def _collect_labelme_samples(
             split_root=source_path,
             group_regex=compiled_regex,
         )
-        dedup_key = (group.lower(), ref_name.lower())
+        dedup_key = _normalized_rel_dedup_key(
+            group_probe,
+            root=source_path,
+            group=group,
+            fallback_name=ref_name,
+        )
         if dedup_key in seen_keys:
             duplicates_removed += 1
             continue
         seen_keys.add(dedup_key)
 
+        raw_img_field = payload.get("imagePath")
         samples.append(
             _DatasetSample(
                 image_path=img_path,
@@ -546,6 +596,10 @@ def _collect_labelme_samples(
                 filename=ref_name,
                 source_group=group,
                 label_counts=_count_labelme_shapes(payload),
+                labelme_payload=dict(payload) if is_stub else None,
+                raw_image_path=str(raw_img_field)
+                if isinstance(raw_img_field, str)
+                else None,
             )
         )
 
@@ -573,11 +627,12 @@ def _collect_labelme_samples(
                 int(frame_num),
             ) in disk_frame_keys:
                 continue
-            payload = frame_records[frame_num]
-            if not isinstance(payload, dict) or not isinstance(
-                payload.get("shapes"), list
+            raw_rec = frame_records[frame_num]
+            if not isinstance(raw_rec, dict) or not isinstance(
+                raw_rec.get("shapes"), list
             ):
                 continue
+            payload = _record_to_labelme_payload(raw_rec)
             fallback_stem = f"{store_stem}_frame_{int(frame_num):06d}"
             img_raw = str(payload.get("imagePath") or "").strip()
             img_path = _resolve_labelme_image_path(
@@ -603,7 +658,12 @@ def _collect_labelme_samples(
             )
             if group == "default" and store_stem:
                 group = store_stem
-            dedup_key = (group.lower(), ref_name.lower())
+            dedup_key = _normalized_rel_dedup_key(
+                group_probe,
+                root=source_path,
+                group=group,
+                fallback_name=ref_name,
+            )
             if dedup_key in seen_keys:
                 duplicates_removed += 1
                 continue
@@ -615,7 +675,8 @@ def _collect_labelme_samples(
                     filename=ref_name,
                     source_group=group,
                     label_counts=_count_labelme_shapes(payload),
-                    labelme_payload=dict(payload),
+                    labelme_payload=payload,
+                    raw_image_path=img_raw or None,
                 )
             )
     return samples, duplicates_removed
@@ -627,7 +688,7 @@ def _collect_coco_samples(
     compiled_regex: Optional[re.Pattern[str]] = None,
     allowed_roots: Optional[Sequence[Path]] = None,
 ) -> Tuple[List[_DatasetSample], int, Dict[str, Any]]:
-    coco_files = _find_coco_json_files(source_path)
+    coco_files = _find_coco_json_files(source_path, allowed_roots=allowed_roots)
     if not coco_files:
         raise ValueError(f"No valid COCO JSON files found under {source_path}.")
 
@@ -694,12 +755,14 @@ def _collect_coco_samples(
                 iid = int(img["id"])
             except (TypeError, ValueError):
                 continue
-            file_name = str(img.get("file_name") or "").strip()
+            file_name = str(img.get("file_name") or "").strip().replace("\\", "/")
             base_name = Path(file_name).name if file_name else f"image_{iid}.png"
             group = infer_source_group(
                 file_name or base_name, group_regex=compiled_regex
             )
-            dedup_key = (group.lower(), base_name.lower())
+            fn_parts = _strip_leading_split_dirs(Path(file_name.lstrip("/")).parts)
+            rel_key = "/".join(fn_parts) if fn_parts else base_name
+            dedup_key = (group.lower(), rel_key.lower())
             if dedup_key in seen_keys:
                 duplicates_removed += 1
                 continue
@@ -870,7 +933,7 @@ def _write_labelme_sample(
         return
     if sample.annotation_path is None:
         return
-    if out_img_name is not None:
+    if out_img_name is not None and sample.raw_image_path != out_img_name:
         try:
             raw_payload = json.loads(sample.annotation_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -920,7 +983,7 @@ def split_dataset_by_group(
     if progress_cb is not None:
         progress_cb(10, "Scanning dataset samples and source groups...")
 
-    fmt, _ = detect_training_dataset_format(src_path)
+    fmt, _ = detect_training_dataset_format(src_path, allowed_roots=allowed_roots)
     yolo_meta: Dict[str, Any] = {}
     coco_meta: Dict[str, Any] = {}
     if fmt == "yolo":
@@ -1012,7 +1075,9 @@ def split_dataset_by_group(
     data_yaml_path: Optional[Path] = None
     cancelled = False
 
-    if not dry_run:
+    if not dry_run and cancel_check is not None and cancel_check():
+        cancelled = True
+    elif not dry_run:
         dest_root.mkdir(parents=True, exist_ok=True)
         # Unlink stale manifests/caches before clearing splits so a cancelled re-split
         # never leaves stale data.yaml or split_manifest.json beside partial outputs.

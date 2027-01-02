@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 import datetime as _dt
 import hashlib
+import io
 import logging
 import math
 import os
@@ -24,13 +26,26 @@ from annolid.annotation.keypoint_visibility import (
 from annolid.annotation.negative_frames import is_labeled_frame_payload
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.annotation.shape_identity import resolve_keypoint_identity
+from annolid.datasets._utils import (
+    balanced_group_split_keys,
+    image_needs_exif_transpose,
+)
 from annolid.datasets.labelme_collection import (
     is_non_labelme_json,
     resolve_image_path,
 )
 from annolid.utils.annotation_compat import img_b64_to_arr
-from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
-from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+from annolid.utils.annotation_store import (
+    AnnotationStore,
+    _record_to_labelme_payload,
+    load_labelme_json,
+)
+from annolid.utils.atomic_io import (
+    atomic_save_pil_image,
+    atomic_write_json,
+    atomic_write_text,
+    install_file,
+)
 from annolid.utils.body_part_shapes import (
     extract_body_part_label,
     extract_body_part_parent_instance,
@@ -122,12 +137,19 @@ def _safe_coco_output_stem(source_path: Path, root: Path, used_stems: Set[str]) 
     return candidate
 
 
+def _normalize_group_id(gid: object) -> Optional[str]:
+    if gid is None or isinstance(gid, bool):
+        return None
+    text = str(gid).strip()
+    return text or None
+
+
 def _list_labelme_records(
-    input_dir: Path, *, recursive: bool = False
+    input_dir: Path, *, recursive: bool = False, include_empty: bool = False
 ) -> List[_LabelmeRecord]:
     records: List[_LabelmeRecord] = []
     used_stems: Set[str] = set()
-    disk_frames_by_dir: Dict[Path, Set[int]] = {}
+    disk_frames_by_prefix: Dict[Tuple[Path, str], Set[int]] = {}
     disk_image_paths: Set[Path] = set()
 
     json_iter = (
@@ -154,16 +176,19 @@ def _list_labelme_records(
         )
         if not has_image:
             continue
-        if not is_labeled_frame_payload(payload, include_negative=True):
+        if not include_empty and not is_labeled_frame_payload(
+            payload, include_negative=True
+        ):
             continue
         resolved_img = image_path.resolve() if image_path is not None else None
         if resolved_img is not None:
             disk_image_paths.add(resolved_img)
         m_frame = _FRAME_SUFFIX_RE.search(json_path.stem)
         if m_frame:
-            disk_frames_by_dir.setdefault(json_path.parent.resolve(), set()).add(
-                int(m_frame.group(1))
-            )
+            stem_prefix = json_path.stem[: m_frame.start()].rstrip("_-")
+            disk_frames_by_prefix.setdefault(
+                (json_path.parent.resolve(), stem_prefix), set()
+            ).add(int(m_frame.group(1)))
         stem = _safe_coco_output_stem(json_path, input_dir, used_stems)
         records.append(
             _LabelmeRecord(
@@ -187,8 +212,10 @@ def _list_labelme_records(
         if recursive and _should_ignore_recursive_path(store_path, input_dir):
             continue
         store_dir = store_path.parent.resolve()
-        disk_frames = disk_frames_by_dir.get(store_dir, set())
         prefix = store_path.name[:-suffix_len] or store_dir.name
+        disk_frames = disk_frames_by_prefix.get(
+            (store_dir, prefix), set()
+        ) | disk_frames_by_prefix.get((store_dir, ""), set())
         try:
             store_records = AnnotationStore(store_path).iter_records()
         except Exception as exc:
@@ -205,10 +232,13 @@ def _list_labelme_records(
                 continue
             if frame_num in disk_frames:
                 continue
-            rec = store_records[fno]
-            if not isinstance(rec, dict):
+            raw_rec = store_records[fno]
+            if not isinstance(raw_rec, dict):
                 continue
-            if not is_labeled_frame_payload(rec, include_negative=True):
+            rec = _record_to_labelme_payload(raw_rec)
+            if not include_empty and not is_labeled_frame_payload(
+                rec, include_negative=True
+            ):
                 continue
             synthetic_json = store_dir / f"{prefix}_{frame_num:09d}.json"
             image_path = resolve_image_path(synthetic_json, payload=rec)
@@ -222,7 +252,7 @@ def _list_labelme_records(
                 continue
             if resolved_img is not None:
                 disk_image_paths.add(resolved_img)
-            disk_frames_by_dir.setdefault(store_dir, set()).add(frame_num)
+            disk_frames_by_prefix.setdefault((store_dir, prefix), set()).add(frame_num)
             stem = _safe_coco_output_stem(synthetic_json, input_dir, used_stems)
             records.append(
                 _LabelmeRecord(
@@ -246,12 +276,47 @@ def _list_labelme_pairs(input_dir: Path) -> List[Tuple[Path, Path]]:
 def _open_record_image_rgb(record: _LabelmeRecord) -> Image.Image:
     if record.image_path is not None and record.image_path.exists():
         with Image.open(record.image_path) as pil:
-            return ImageOps.exif_transpose(pil.convert("RGB"))
+            return ImageOps.exif_transpose(pil).convert("RGB")
     image_data = record.payload.get("imageData")
     if isinstance(image_data, str) and image_data.strip():
-        arr = img_b64_to_arr(image_data)
-        return Image.fromarray(arr).convert("RGB")
+        try:
+            raw_bytes = base64.b64decode(image_data)
+            with Image.open(io.BytesIO(raw_bytes)) as pil:
+                return ImageOps.exif_transpose(pil).convert("RGB")
+        except Exception:
+            arr = img_b64_to_arr(image_data)
+            return Image.fromarray(arr).convert("RGB")
     raise FileNotFoundError(f"Image not found for annotation: {record.source_path}")
+
+
+def _write_record_jpeg(record: _LabelmeRecord, dst_img: Path) -> Tuple[int, int]:
+    """Write ``record`` image as JPEG to ``dst_img`` and return ``(width, height)``."""
+    if record.image_path is not None and record.image_path.exists():
+        needs_transpose = image_needs_exif_transpose(record.image_path)
+        with Image.open(record.image_path) as pil:
+            if not needs_transpose and pil.format == "JPEG" and pil.mode == "RGB":
+                w, h = pil.size
+                copy_directly = True
+            else:
+                rgb = ImageOps.exif_transpose(pil).convert("RGB")
+                w, h = rgb.size
+                copy_directly = False
+        if copy_directly:
+            install_file(record.image_path, dst_img, mode="copy")
+            return int(w), int(h)
+        try:
+            atomic_save_pil_image(rgb, dst_img, format="JPEG", quality=95)
+            return int(w), int(h)
+        finally:
+            rgb.close()
+
+    pil = _open_record_image_rgb(record)
+    try:
+        w, h = pil.size
+        atomic_save_pil_image(pil, dst_img, format="JPEG", quality=95)
+        return int(w), int(h)
+    finally:
+        pil.close()
 
 
 _VALID_EXPORT_LEVELS = {"instances", "parts", "both"}
@@ -337,10 +402,12 @@ def _read_label_names(
         if not path.exists():
             raise FileNotFoundError(f"labels_file not found: {path}")
         labels: List[str] = []
+        seen_labels: Set[str] = set()
         for raw in path.read_text(encoding="utf-8").splitlines():
             name = str(raw).strip()
-            if not name or name in _IGNORE_LABELS:
+            if not name or name in _IGNORE_LABELS or name in seen_labels:
                 continue
+            seen_labels.add(name)
             labels.append(name)
         return labels
 
@@ -390,9 +457,17 @@ def _shape_to_polygon_points(
             return None
         return x, y
 
+    h, w = image_hw
+    fw, fh = float(max(0, int(w))), float(max(0, int(h)))
+
+    def _clamp(x: float, y: float) -> Tuple[float, float]:
+        if fw > 0.0 and fh > 0.0:
+            return min(max(x, 0.0), fw), min(max(y, 0.0), fh)
+        return x, y
+
     if shape_type in {"polygon", "oriented_rectangle"}:
         poly = [_pt(p) for p in points]
-        out = [[pt[0], pt[1]] for pt in poly if pt is not None]
+        out = [list(_clamp(pt[0], pt[1])) for pt in poly if pt is not None]
         distinct = {(round(x, 6), round(y, 6)) for x, y in out}
         return out if len(out) >= 3 and len(distinct) >= 3 else None
 
@@ -400,10 +475,12 @@ def _shape_to_polygon_points(
         p1, p2 = _pt(points[0]), _pt(points[1])
         if p1 is None or p2 is None:
             return None
-        x1, y1 = p1
-        x2, y2 = p2
+        x1, y1 = _clamp(*p1)
+        x2, y2 = _clamp(*p2)
         xa, xb = sorted([x1, x2])
         ya, yb = sorted([y1, y2])
+        if xa >= xb or ya >= yb:
+            return None
         return [[xa, ya], [xb, ya], [xb, yb], [xa, yb]]
 
     if shape_type == "circle" and len(points) >= 2:
@@ -416,29 +493,36 @@ def _shape_to_polygon_points(
         if r <= 0:
             return None
         num = 32
-        return [
-            [
-                cx + r * math.cos(2 * math.pi * i / num),
-                cy + r * math.sin(2 * math.pi * i / num),
-            ]
+        out = [
+            list(
+                _clamp(
+                    cx + r * math.cos(2 * math.pi * i / num),
+                    cy + r * math.sin(2 * math.pi * i / num),
+                )
+            )
             for i in range(num)
         ]
+        distinct = {(round(x, 6), round(y, 6)) for x, y in out}
+        return out if len(distinct) >= 3 else None
 
     if shape_type == "point" and len(points) >= 1:
         p = _pt(points[0])
         if p is None:
             return None
         x, y = p
-        h, w = image_hw
         r = max(3.0, float(min(h, w)) * float(radius_ratio))
         num = 20
-        return [
-            [
-                x + r * math.cos(2 * math.pi * i / num),
-                y + r * math.sin(2 * math.pi * i / num),
-            ]
+        out = [
+            list(
+                _clamp(
+                    x + r * math.cos(2 * math.pi * i / num),
+                    y + r * math.sin(2 * math.pi * i / num),
+                )
+            )
             for i in range(num)
         ]
+        distinct = {(round(px, 6), round(py, 6)) for px, py in out}
+        return out if len(distinct) >= 3 else None
 
     return None
 
@@ -689,12 +773,12 @@ def _append_segmentation_annotations(
             continue
         is_part = is_body_part_shape_payload(shape)
         parent_inst = extract_body_part_parent_instance(shape) if is_part else ""
-        gid = shape.get("group_id")
+        gid = _normalize_group_id(shape.get("group_id"))
         if is_part:
-            owner = parent_inst or (str(gid) if gid is not None else f"part_{sidx}")
+            owner = parent_inst or (gid if gid is not None else f"part_{sidx}")
             gid_key = f"part:{owner}:{label_name}:{sidx}"
         else:
-            gid_key = str(gid) if gid is not None else f"shape_{sidx}"
+            gid_key = gid if gid is not None else f"shape_{sidx}"
         grouped.setdefault((label_name, gid_key, is_part, parent_inst), []).append(
             shape
         )
@@ -803,21 +887,53 @@ def _append_keypoint_annotations(
     # For non-point shapes (polygon / rectangle) lacking group_id we still
     # use a per-shape unique key so separate instance masks are not merged.
     grouped_kp: Dict[str, List[Dict[str, object]]] = {}
+    ungrouped_non_point_keys: List[Tuple[str, str]] = []
     for sidx, shape in enumerate(payload.get("shapes", [])):
         if not isinstance(shape, dict):
             continue
         if is_zone_shape_payload(shape) or is_body_part_shape_payload(shape):
             continue
-        gid = shape.get("group_id")
+        gid = _normalize_group_id(shape.get("group_id"))
         st = str(shape.get("shape_type") or "polygon").lower().strip()
         if gid is not None:
-            gid_key = str(gid)
+            gid_key = gid
         elif st == "point":
             inst_hint, _kp = _resolve_labelme_keypoint_identity(shape, pose_schema)
             gid_key = f"inst:{inst_hint}" if inst_hint else "_default_instance_"
         else:
             gid_key = f"shape_{sidx}"
+            ungrouped_non_point_keys.append(
+                (gid_key, str(shape.get("label") or "").strip())
+            )
         grouped_kp.setdefault(gid_key, []).append(shape)
+
+    # Merge ungrouped non-point shapes with matching ungrouped keypoint buckets
+    # when the pairing is unambiguous (prevents splitting single-animal polygon + keypoints).
+    if ungrouped_non_point_keys:
+        label_counts: Dict[str, int] = {}
+        for _k, lbl in ungrouped_non_point_keys:
+            if lbl:
+                label_counts[lbl] = label_counts.get(lbl, 0) + 1
+        remaining_ungrouped: List[str] = []
+        for shape_key, lbl in ungrouped_non_point_keys:
+            inst_bucket = f"inst:{lbl}" if lbl else ""
+            if (
+                inst_bucket
+                and label_counts.get(lbl, 0) == 1
+                and inst_bucket in grouped_kp
+                and shape_key in grouped_kp
+            ):
+                grouped_kp[inst_bucket].extend(grouped_kp.pop(shape_key))
+            else:
+                remaining_ungrouped.append(shape_key)
+        if (
+            len(remaining_ungrouped) == 1
+            and "_default_instance_" in grouped_kp
+            and remaining_ungrouped[0] in grouped_kp
+        ):
+            grouped_kp["_default_instance_"].extend(
+                grouped_kp.pop(remaining_ungrouped[0])
+            )
 
     for _gid, shapes in grouped_kp.items():
         non_point_shapes: List[Dict[str, object]] = []
@@ -1027,6 +1143,56 @@ def _write_coco_export_files(
     )
 
 
+def _select_train_keys(
+    records: Sequence[_LabelmeRecord],
+    *,
+    input_dir: Path,
+    train_valid_split: float,
+    seed: int,
+    group_by_source: bool,
+) -> Tuple[List[_LabelmeRecord], Set[Tuple[Path, str]]]:
+    """Order records deterministically and choose which record keys belong to train."""
+    shuffled = list(records)
+    total = len(shuffled)
+    train_n = _normalize_train_count(total, train_valid_split)
+    if not group_by_source:
+        random.Random(int(seed)).shuffle(shuffled)
+        return shuffled, {
+            (rec.source_path, rec.output_stem) for rec in shuffled[:train_n]
+        }
+
+    group_counts: Dict[str, int] = {}
+    rec_groups: Dict[Tuple[Path, str], str] = {}
+    for rec in shuffled:
+        key = (rec.source_path, rec.output_stem)
+        try:
+            rel_parent = rec.source_path.parent.relative_to(input_dir).as_posix()
+        except ValueError:
+            rel_parent = rec.source_path.parent.name
+        m_fr = _FRAME_SUFFIX_RE.search(rec.source_path.stem)
+        stem_prefix = (
+            rec.source_path.stem[: m_fr.start()].rstrip("_-")
+            if m_fr
+            else rec.source_path.stem
+        )
+        gkey = f"{rel_parent}/{stem_prefix}" if rel_parent != "." else stem_prefix
+        rec_groups[key] = gkey
+        group_counts[gkey] = group_counts.get(gkey, 0) + 1
+
+    if train_n == 0:
+        return shuffled, set()
+    if train_n >= total:
+        return shuffled, {(rec.source_path, rec.output_stem) for rec in shuffled}
+    if len(group_counts) >= 2:
+        val_ratio = max(0.0, min(1.0, (total - train_n) / float(total)))
+        train_g, _val_g, _test_g = balanced_group_split_keys(
+            group_counts, val_size=val_ratio, seed=int(seed)
+        )
+        return shuffled, {key for key, gkey in rec_groups.items() if gkey in train_g}
+    random.Random(int(seed)).shuffle(shuffled)
+    return shuffled, {(rec.source_path, rec.output_stem) for rec in shuffled[:train_n]}
+
+
 def convert(
     input_annotated_dir: str,
     output_annotated_dir: str,
@@ -1039,6 +1205,9 @@ def convert(
     export_level: str = "instances",
     pose_schema_path: Optional[str | Path] = None,
     recursive: bool = False,
+    seed: int = 0,
+    group_by_source: bool = False,
+    include_empty: bool = False,
 ) -> Iterator[Tuple[int, str]]:
     """Convert LabelMe directory to train/valid COCO JSON files.
 
@@ -1077,8 +1246,14 @@ def convert(
     out_dir = Path(output_annotated_dir).expanduser().resolve()
     if not input_dir.exists():
         raise FileNotFoundError(f"Input directory not found: {input_dir}")
+    if out_dir == input_dir or out_dir in input_dir.parents:
+        raise ValueError(
+            f"Refusing to write COCO output into input directory or ancestor: {out_dir}"
+        )
 
-    records = _list_labelme_records(input_dir, recursive=bool(recursive))
+    records = _list_labelme_records(
+        input_dir, recursive=bool(recursive), include_empty=bool(include_empty)
+    )
     total = len(records)
     if total == 0:
         raise ValueError(
@@ -1114,10 +1289,13 @@ def convert(
 
     name_to_id = {str(cat["name"]): int(cat["id"]) for cat in categories}
 
-    shuffled = list(records)
-    random.Random(0).shuffle(shuffled)
-    train_n = _normalize_train_count(total, train_valid_split)
-    train_keys = {(rec.source_path, rec.output_stem) for rec in shuffled[:train_n]}
+    shuffled, train_keys = _select_train_keys(
+        records,
+        input_dir=input_dir,
+        train_valid_split=train_valid_split,
+        seed=seed,
+        group_by_source=group_by_source,
+    )
 
     train_img_dir = out_dir / "train" / "JPEGImages"
     valid_img_dir = out_dir / "valid" / "JPEGImages"
@@ -1154,25 +1332,19 @@ def convert(
         if not isinstance(payload, dict):
             continue
 
-        pil = _open_record_image_rgb(record)
-        try:
-            w, h = pil.size
-
-            is_train = (record.source_path, record.output_stem) in train_keys
-            if is_train:
-                dst_img = train_img_dir / f"{record.output_stem}.jpg"
-                pil.save(dst_img, format="JPEG", quality=95)
-                image_id = train_img_id
-                train_img_id += 1
-                target = train_data
-            else:
-                dst_img = valid_img_dir / f"{record.output_stem}.jpg"
-                pil.save(dst_img, format="JPEG", quality=95)
-                image_id = valid_img_id
-                valid_img_id += 1
-                target = valid_data
-        finally:
-            pil.close()
+        is_train = (record.source_path, record.output_stem) in train_keys
+        if is_train:
+            dst_img = train_img_dir / f"{record.output_stem}.jpg"
+            w, h = _write_record_jpeg(record, dst_img)
+            image_id = train_img_id
+            train_img_id += 1
+            target = train_data
+        else:
+            dst_img = valid_img_dir / f"{record.output_stem}.jpg"
+            w, h = _write_record_jpeg(record, dst_img)
+            image_id = valid_img_id
+            valid_img_id += 1
+            target = valid_data
 
         ann_rel = os.path.relpath(
             dst_img,

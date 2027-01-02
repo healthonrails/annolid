@@ -69,16 +69,19 @@ class AudioLoader:
     def play_selected_part(
         self, x_start: float, x_end: float, *, blocking: bool = True
     ) -> bool:
-        if x_end <= x_start:
+        start_sec = max(0.0, float(x_start))
+        end_sec = float(x_end)
+        if end_sec <= start_sec:
             return False
-        selected_audio = self.slice_seconds(float(x_start), float(x_end))
+        selected_audio = self.slice_seconds(start_sec, end_sec)
         if selected_audio is None or getattr(selected_audio, "size", 0) == 0:
             logger.debug("Selected audio part is empty; skipping playback.")
             return False
         started = bool(
             play_audio_buffer(selected_audio, self.sample_rate, blocking=blocking)
         )
-        self._buffer.playhead_sample = int(round(float(x_start) * self.sample_rate))
+        if started:
+            self._buffer.playhead_sample = int(round(start_sec * self.sample_rate))
         return started
 
     def stop(self) -> None:

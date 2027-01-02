@@ -29,13 +29,22 @@ def _resolve_labelme_input_dir(input_dir: Path) -> Path:
 
 def _run_labelme_to_coco(args: argparse.Namespace) -> int:
     input_dir = _resolve_labelme_input_dir(Path(args.input_dir).expanduser().resolve())
+    mode_val = str(args.mode or "segmentation").strip().lower()
+    if mode_val == "instance":
+        mode_val = "segmentation"
+    labels_arg = str(args.labels_file).strip() if args.labels_file else None
+    pose_schema_arg = (
+        Path(args.pose_schema).expanduser().resolve() if args.pose_schema else None
+    )
     output_paths: List[str] = []
     for progress, path in labelme_to_coco_convert(
         input_annotated_dir=str(input_dir),
         output_annotated_dir=str(Path(args.output_dir).expanduser().resolve()),
-        labels_file=args.labels_file,
+        labels_file=labels_arg,
         train_valid_split=float(args.train_valid_split),
-        output_mode=str(args.mode),
+        output_mode=mode_val,
+        pose_schema_path=pose_schema_arg,
+        recursive=bool(args.recursive),
     ):
         if path:
             output_paths.append(str(path))
@@ -54,7 +63,7 @@ def _run_labelme_to_coco(args: argparse.Namespace) -> int:
     ]
     payload: Dict[str, object] = {
         "ok": True,
-        "mode": str(args.mode),
+        "mode": mode_val,
         "input_dir": str(input_dir),
         "output_dir": str(output_dir),
         "generated_annotations": generated_annotations,
@@ -100,6 +109,10 @@ def _run_coco_to_labelme(args: argparse.Namespace) -> int:
 def _run_coco_spec_to_yolo(args: argparse.Namespace) -> int:
     spec_yaml = Path(args.spec_yaml).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
+    if output_dir.exists() and any(output_dir.iterdir()) and not bool(args.overwrite):
+        raise FileExistsError(
+            f"Output directory already exists and is non-empty (pass --overwrite to replace): {output_dir}"
+        )
     yolo_yaml = materialize_coco_spec_as_yolo(
         config_path=spec_yaml,
         output_dir=output_dir,
@@ -129,14 +142,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_labelme_to_coco.add_argument("--output-dir", required=True)
     p_labelme_to_coco.add_argument(
         "--mode",
-        choices=("segmentation", "keypoints"),
+        choices=("segmentation", "keypoints", "instance"),
         default="segmentation",
-        help="COCO export mode (default: segmentation).",
+        help="COCO export mode (default: segmentation; 'instance' is accepted as an alias).",
     )
     p_labelme_to_coco.add_argument(
         "--labels-file",
-        default="labels.txt",
-        help="Optional labels file for segmentation mode.",
+        default=None,
+        help="Optional labels file for segmentation mode (auto-inferred when omitted).",
+    )
+    p_labelme_to_coco.add_argument(
+        "--pose-schema",
+        default=None,
+        help="Optional PoseSchema JSON/YAML for canonical keypoint ordering in keypoints mode.",
+    )
+    p_labelme_to_coco.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Recursively scan subdirectories under --input-dir.",
     )
     p_labelme_to_coco.add_argument(
         "--train-valid-split",
@@ -181,6 +204,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--link-mode",
         choices=("hardlink", "copy", "symlink"),
         default="hardlink",
+    )
+    p_coco_spec_to_yolo.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow replacing a non-empty --output-dir.",
     )
     p_coco_spec_to_yolo.set_defaults(_handler=_run_coco_spec_to_yolo)
 

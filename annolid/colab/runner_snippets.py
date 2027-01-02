@@ -29,9 +29,22 @@ def safe_extract_zip(
             if stat.S_ISLNK(mode):
                 raise ValueError(f"Refusing to extract symlink from archive: {info.filename}")
             raw_name = str(info.filename or "").replace("\\\\", "/")
-            rel = Path(raw_name)
-            if "\\x00" in raw_name or rel.is_absolute() or rel.drive or ".." in rel.parts:
+            if (
+                "\\x00" in raw_name
+                or raw_name.startswith("/")
+                or (len(raw_name) >= 2 and raw_name[1] == ":")
+            ):
                 raise ValueError(f"Unsafe archive entry: {info.filename}")
+            rel = Path(raw_name)
+            if rel.is_absolute() or rel.drive or ".." in rel.parts:
+                raise ValueError(f"Unsafe archive entry: {info.filename}")
+            probe = target_root
+            for part in rel.parts:
+                if part in {"", "."}:
+                    continue
+                probe = probe / part
+                if probe.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlink: {info.filename}")
             dest = (target_root / rel).resolve()
             if target_root != dest and target_root not in dest.parents:
                 raise ValueError(f"Unsafe archive entry: {info.filename}")
@@ -39,8 +52,6 @@ def safe_extract_zip(
                 dest.mkdir(parents=True, exist_ok=True)
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.is_symlink():
-                raise ValueError(f"Refusing to overwrite symlink: {info.filename}")
             with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
                 while True:
                     chunk = src_f.read(256 * 1024)
@@ -61,11 +72,15 @@ def normalize_extracted_yolo_yaml_paths(input_dir: Path, log_fn=None) -> None:
 
         for _yml in sorted(input_dir.rglob("data.yaml")):
             _cfg = _yaml.safe_load(_yml.read_text(encoding="utf-8"))
-            if isinstance(_cfg, dict) and str(_cfg.get("path", "")).strip() in {"", "."}:
-                _cfg["path"] = str(_yml.parent.resolve())
-                _yml.write_text(_yaml.safe_dump(_cfg, sort_keys=False), encoding="utf-8")
-                if log_fn is not None:
-                    log_fn(f"Resolved dataset YAML path -> {_cfg['path']}")
+            if isinstance(_cfg, dict):
+                _raw_p = str(_cfg.get("path", "")).strip()
+                if _raw_p in {"", "."} or (
+                    Path(_raw_p).is_absolute() and not Path(_raw_p).exists()
+                ):
+                    _cfg["path"] = str(_yml.parent.resolve())
+                    _yml.write_text(_yaml.safe_dump(_cfg, sort_keys=False), encoding="utf-8")
+                    if log_fn is not None:
+                        log_fn(f"Resolved dataset YAML path -> {_cfg['path']}")
     except Exception as _yaml_exc:
         if log_fn is not None:
             log_fn(f"[WARN] Could not normalize extracted data.yaml path: {_yaml_exc}")

@@ -11,14 +11,26 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, Optional, Sequence, Tuple
 
 from annolid.annotation.labelme2yolo import Labelme2YOLO
+from annolid.annotation.negative_frames import is_labeled_frame_payload
 from annolid.annotation.pose_schema import find_pose_schema_in_dir
+from annolid.datasets._utils import (
+    image_needs_exif_transpose,
+    is_path_within_roots,
+    make_private_tempdir,
+    normalize_allowed_roots,
+)
 from annolid.datasets.labelme_collection import (
+    IMAGE_EXTENSIONS,
     iter_label_index_records,
     is_labeled_labelme_json,
     normalize_split_name,
     resolve_image_path,
 )
-from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.annotation_store import (
+    AnnotationStore,
+    iter_annotation_stores_in_dir,
+    load_labelme_json,
+)
 from annolid.utils.atomic_io import install_file
 from annolid.utils.logger import logger
 from annolid.utils.zone_shapes import is_zone_shape_payload
@@ -118,10 +130,15 @@ def _discover_pose_schema_file(
     pairs: Sequence[IndexedPair],
     common_pairs_root: Path,
     index_file: Path,
+    allowed_roots: Tuple[Path, ...] = (),
 ) -> Optional[Path]:
     """Resolve an explicit or auto-discovered pose schema file for staged YOLO conversion."""
     if pose_schema_path is not None:
         resolved = Path(pose_schema_path).expanduser().resolve()
+        if allowed_roots and not is_path_within_roots(resolved, allowed_roots):
+            raise PermissionError(
+                f"Pose schema path is outside allowed_read_roots: {resolved}"
+            )
         if not resolved.is_file():
             raise FileNotFoundError(f"Pose schema not found: {resolved}")
         return resolved
@@ -134,6 +151,8 @@ def _discover_pose_schema_file(
             resolved_dir = candidate.expanduser().resolve()
         except OSError:
             resolved_dir = candidate
+        if allowed_roots and not is_path_within_roots(resolved_dir, allowed_roots):
+            return
         if resolved_dir not in seen and resolved_dir.is_dir():
             seen.add(resolved_dir)
             search_dirs.append(resolved_dir)
@@ -149,6 +168,8 @@ def _discover_pose_schema_file(
     for folder in search_dirs:
         found = find_pose_schema_in_dir(folder)
         if found is not None and found.is_file():
+            if allowed_roots and not is_path_within_roots(found, allowed_roots):
+                continue
             return found
     return None
 
@@ -174,10 +195,32 @@ def _validate_dataset_dir(output_dir: Path, dataset_name: str) -> Path:
     return dataset_dir
 
 
+def _frame_exists_in_any_store(json_path: Path) -> bool:
+    frame_num = AnnotationStore.frame_number_from_path(json_path)
+    if frame_num is None:
+        return False
+    canonical = AnnotationStore.for_frame_path(json_path)
+    if canonical.store_path.exists() and canonical.has_frame_fast(frame_num):
+        return True
+    parent = json_path.parent
+    if parent.is_dir():
+        for store_path in iter_annotation_stores_in_dir(parent):
+            if store_path == canonical.store_path:
+                continue
+            try:
+                store = AnnotationStore(store_path)
+                if store.has_frame_fast(frame_num):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def _iter_indexed_pairs_with_payload(
     index_file: Path,
     *,
     include_empty: bool = False,
+    allowed_roots: Tuple[Path, ...] = (),
 ) -> Iterator[Tuple[Optional[IndexedPair], Optional[Dict[str, object]], str]]:
     """Yield (pair, payload, reason) loading each deduplicated JSON at most once."""
     index_file = Path(index_file).expanduser().resolve()
@@ -191,42 +234,31 @@ def _iter_indexed_pairs_with_payload(
             yield None, None, "missing_image_path"
             continue
         image_path = _resolve_index_entry_path(image_path_raw, index_dir=index_dir)
+        if allowed_roots and not is_path_within_roots(image_path, allowed_roots):
+            raise PermissionError(
+                f"Indexed image_path is outside allowed_read_roots: {image_path}"
+            )
 
         json_path: Optional[Path] = None
         if isinstance(json_path_raw, str) and json_path_raw:
             json_path = _resolve_index_entry_path(json_path_raw, index_dir=index_dir)
+            if allowed_roots and not is_path_within_roots(json_path, allowed_roots):
+                raise PermissionError(
+                    f"Indexed json_path is outside allowed_read_roots: {json_path}"
+                )
 
         if json_path is None:
             inferred = image_path.with_suffix(".json")
-            if inferred.exists():
+            if inferred.exists() or _frame_exists_in_any_store(inferred):
                 json_path = inferred
-            else:
-                from annolid.utils.annotation_store import AnnotationStore
-
-                inferred_frame = AnnotationStore.frame_number_from_path(inferred)
-                if inferred_frame is not None:
-                    store = AnnotationStore.for_frame_path(inferred)
-                    if store.store_path.exists() and store.has_frame_fast(
-                        inferred_frame
-                    ):
-                        json_path = inferred
 
         if json_path is None:
             yield None, None, "missing_json"
             continue
 
-        if not json_path.exists():
-            from annolid.utils.annotation_store import AnnotationStore
-
-            frame_num = AnnotationStore.frame_number_from_path(json_path)
-            store = AnnotationStore.for_frame_path(json_path)
-            if not (
-                frame_num is not None
-                and store.store_path.exists()
-                and store.has_frame_fast(frame_num)
-            ):
-                yield None, None, "missing_json"
-                continue
+        if not json_path.exists() and not _frame_exists_in_any_store(json_path):
+            yield None, None, "missing_json"
+            continue
 
         payload: Optional[Dict[str, object]] = None
         try:
@@ -244,7 +276,11 @@ def _iter_indexed_pairs_with_payload(
             continue
 
         if not image_path.exists():
-            resolved = resolve_image_path(json_path, payload=payload)
+            resolved = resolve_image_path(
+                json_path,
+                payload=payload,
+                allowed_roots=allowed_roots or None,
+            )
             if resolved is None or not resolved.exists():
                 yield None, None, "missing_image"
                 continue
@@ -285,15 +321,19 @@ def build_yolo_from_label_index(
     overwrite: bool = True,
     keep_staging: bool = False,
     pose_schema_path: Optional[Path | str] = None,
+    allowed_read_roots: Optional[Sequence[Path | str]] = None,
     pred_worker=None,
     stop_event=None,
 ) -> Dict[str, object]:
     """Convert an Annolid label index JSONL into a YOLO dataset directory.
 
-    This stages per-frame JSON+PNG pairs into a temporary directory so existing
+    This stages per-frame JSON+image pairs into a temporary directory so existing
     Labelme2YOLO conversion can run. Missing/deleted JSON or images are skipped.
     """
+    norm_allowed_roots = normalize_allowed_roots(allowed_read_roots)
     index_file = Path(index_file).expanduser().resolve()
+    if norm_allowed_roots and not is_path_within_roots(index_file, norm_allowed_roots):
+        raise PermissionError(f"index_file is outside allowed_read_roots: {index_file}")
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     dataset_dir = _validate_dataset_dir(output_dir, dataset_name)
@@ -310,7 +350,9 @@ def build_yolo_from_label_index(
     }
 
     for pair, payload, reason in _iter_indexed_pairs_with_payload(
-        index_file, include_empty=include_empty
+        index_file,
+        include_empty=include_empty,
+        allowed_roots=norm_allowed_roots,
     ):
         stats["records_total"] += 1
         if pair is None:
@@ -338,7 +380,11 @@ def build_yolo_from_label_index(
         }
 
     requested_task = (task or "auto").strip().lower()
-    if requested_task not in {"auto", "segmentation", "pose"}:
+    if requested_task in {"seg", "segment"}:
+        requested_task = "segmentation"
+    elif requested_task in {"det", "detection", "bbox"}:
+        requested_task = "detect"
+    if requested_task not in {"auto", "detect", "segmentation", "pose"}:
         raise ValueError(f"Unsupported task: {task!r}")
 
     effective_task = requested_task
@@ -379,9 +425,7 @@ def build_yolo_from_label_index(
 
     staging_parent = (output_dir / "logs") if keep_staging else output_dir
     staging_parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(
-        tempfile.mkdtemp(prefix=".index_staging_", dir=str(staging_parent))
-    )
+    staging_dir = make_private_tempdir(prefix=".index_staging_", dir=staging_parent)
 
     try:
         total = len(pairs)
@@ -453,15 +497,37 @@ def build_yolo_from_label_index(
                 split_dir = split_dir / group_subdir
             split_dir.mkdir(parents=True, exist_ok=True)
             staged_json = split_dir / f"{stem}.json"
-            staged_png = split_dir / f"{stem}.png"
             payload = dict(cached_payload)
 
-            # Ensure the staged image uses .png to satisfy existing Labelme2YOLO filtering,
-            # baking EXIF orientation and syncing imageWidth/imageHeight when transposed.
-            actual_staged_img = staged_png
-            if pair.image_path.suffix.lower() == ".png":
-                _install_file(pair.image_path, staged_png, mode=link_mode)
+            if effective_task in {"segmentation", "detect"}:
+                shapes = payload.get("shapes") or []
+                if not isinstance(shapes, list):
+                    shapes = []
+                payload["shapes"] = [
+                    s
+                    for s in shapes
+                    if isinstance(s, dict)
+                    and (s.get("shape_type") or "polygon").lower() != "point"
+                ]
+                if not include_empty and not is_labeled_frame_payload(
+                    payload, include_negative=True
+                ):
+                    stats["skipped_empty_shapes"] += 1
+                    continue
+            # For pose, keep polygons + points so polygons can provide better bounds.
+
+            # Keep native image extensions via hardlink/copy unless EXIF transpose is needed,
+            # avoiding expensive JPEG->PNG decode/re-encode overhead.
+            src_suffix = pair.image_path.suffix.lower()
+            needs_transpose = src_suffix != ".png" and image_needs_exif_transpose(
+                pair.image_path
+            )
+            if src_suffix in IMAGE_EXTENSIONS and not needs_transpose:
+                actual_staged_img = split_dir / f"{stem}{pair.image_path.suffix}"
+                _install_file(pair.image_path, actual_staged_img, mode=link_mode)
             else:
+                staged_png = split_dir / f"{stem}.png"
+                actual_staged_img = staged_png
                 try:
                     from PIL import Image, ImageOps
 
@@ -477,21 +543,8 @@ def build_yolo_from_label_index(
                             payload["imageWidth"] = int(transposed.size[0])
                             payload["imageHeight"] = int(transposed.size[1])
                 except Exception:
-                    # Preserve original suffix when falling back to raw byte copy.
                     actual_staged_img = split_dir / f"{stem}{pair.image_path.suffix}"
                     _install_file(pair.image_path, actual_staged_img, mode="copy")
-
-            if effective_task == "segmentation":
-                shapes = payload.get("shapes") or []
-                if not isinstance(shapes, list):
-                    shapes = []
-                payload["shapes"] = [
-                    s
-                    for s in shapes
-                    if isinstance(s, dict)
-                    and (s.get("shape_type") or "polygon").lower() != "point"
-                ]
-            # For pose, keep polygons + points so polygons can provide better bounds.
 
             payload["imagePath"] = actual_staged_img.name
             payload.pop("imageData", None)
@@ -533,6 +586,7 @@ def build_yolo_from_label_index(
             pairs=pairs,
             common_pairs_root=common_pairs_root,
             index_file=index_file,
+            allowed_roots=norm_allowed_roots,
         )
         if discovered_schema is not None:
             schema_ext = discovered_schema.suffix.lower()
@@ -544,7 +598,10 @@ def build_yolo_from_label_index(
 
         for meta_parent in (index_file.parent, common_pairs_root):
             proj_meta = meta_parent / "project.annolid.json"
-            if proj_meta.is_file():
+            if proj_meta.is_file() and (
+                not norm_allowed_roots
+                or is_path_within_roots(proj_meta, norm_allowed_roots)
+            ):
                 dst_proj = staging_dir / "project.annolid.json"
                 if not dst_proj.exists():
                     shutil.copy2(proj_meta, dst_proj)
@@ -553,6 +610,7 @@ def build_yolo_from_label_index(
         staged_dataset_dir = staging_dir / dataset_dir.name
         converter = Labelme2YOLO(
             str(staging_dir),
+            to_seg=(effective_task != "detect"),
             yolo_dataset_name=dataset_dir.name,
             include_visibility=bool(include_visibility),
             pose_schema_path=staged_schema_path,

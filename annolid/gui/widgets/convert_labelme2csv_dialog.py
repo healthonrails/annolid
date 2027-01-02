@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -21,20 +22,24 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
-from annolid.annotation.labelme2csv import convert_json_to_csv
 from annolid.gui.qt_threads import CallableTaskThread, retire_worker_thread
 from annolid.postprocessing.zone_schema import load_zone_shapes
-from annolid.services.export import export_pose_dataset
+from annolid.services.export import (
+    export_labelme_json_to_csv as convert_json_to_csv,
+    export_pose_dataset,
+)
 from annolid.utils.annotation_store import load_labelme_json
 
 _LabelmeExportWorker = CallableTaskThread
 
 
 class LabelmeJsonToCsvDialog(QDialog):
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.json_folder_path: str | None = None
         self._worker: _LabelmeExportWorker | None = None
+        self._stop_event: threading.Event | None = None
+        self._last_auto_zone_file: str = ""
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -255,21 +260,26 @@ class LabelmeJsonToCsvDialog(QDialog):
         return None
 
     def select_folder(self) -> None:
-        folder_dialog = QFileDialog(self)
-        folder_dialog.setFileMode(QFileDialog.Directory)
-        folder_dialog.setNameFilter("JSON files (*.json)")
-        folder_dialog.setOption(QFileDialog.ShowDirsOnly, True)
-        folder_dialog.setWindowTitle("Select JSON folder")
-        if not folder_dialog.exec_():
+        start = self.json_folder_path or str(Path.home())
+        folder_path = QFileDialog.getExistingDirectory(
+            self, "Select JSON folder", start
+        )
+        if not folder_path:
             return
 
-        folder_path = folder_dialog.selectedFiles()[0]
         self.json_folder_path = folder_path
         self.txt_selected_folder.setText(folder_path)
 
+        current_zone = self.zone_file_path_edit.text().strip()
         suggested_zone = self._suggest_zone_file(folder_path)
-        if suggested_zone is not None and not self.zone_file_path_edit.text().strip():
-            self.zone_file_path_edit.setText(str(suggested_zone))
+        if not current_zone or current_zone == self._last_auto_zone_file:
+            if suggested_zone is not None:
+                new_zone = str(suggested_zone)
+                self._last_auto_zone_file = new_zone
+                self.zone_file_path_edit.setText(new_zone)
+            elif current_zone == self._last_auto_zone_file:
+                self.zone_file_path_edit.clear()
+                self._last_auto_zone_file = ""
 
         self._refresh_ui_state()
 
@@ -414,12 +424,15 @@ class LabelmeJsonToCsvDialog(QDialog):
         pose_fmt = str(self.pose_export_format_combo.currentData() or "deeplabcut-csv")
         pose_shape_mode = str(self.pose_export_shape_mode_combo.currentData() or "auto")
 
+        stop_event = threading.Event()
+        self._stop_event = stop_event
+
         def _job() -> dict[str, Any]:
             tracking_csv_path = self._default_tracking_csv_path(json_folder_path)
             tracked_csv_path = self._default_tracked_csv_path(json_folder_path)
 
             if export_tracking or export_tracked:
-                convert_json_to_csv(
+                res = convert_json_to_csv(
                     json_folder_path,
                     csv_file=str(tracking_csv_path),
                     tracked_csv_file=(
@@ -427,12 +440,15 @@ class LabelmeJsonToCsvDialog(QDialog):
                     ),
                     force_rewrite_tracking_csv=force_rewrite,
                     include_tracking_output=export_tracking,
+                    stop_event=stop_event,
                 )
+                if stop_event.is_set() or res == "Stopped":
+                    return {"cancelled": True}
 
             corrected_path = None
             audit_path = None
             zone_message = None
-            if apply_zone_policy:
+            if apply_zone_policy and not stop_event.is_set():
                 corrected_path, audit_path, zone_message = (
                     self._apply_zone_policy_to_tracked_csv(
                         tracked_csv_path,
@@ -444,7 +460,7 @@ class LabelmeJsonToCsvDialog(QDialog):
                 )
 
             pose_output_path = None
-            if export_pose:
+            if export_pose and not stop_event.is_set():
                 pose_target = self._default_pose_export_path(json_folder_path, pose_fmt)
                 pose_summary = export_pose_dataset(
                     json_folder_path,
@@ -457,6 +473,7 @@ class LabelmeJsonToCsvDialog(QDialog):
                 pose_output_path = pose_summary.get("output_path") or str(pose_target)
 
             return {
+                "cancelled": stop_event.is_set(),
                 "export_tracking": export_tracking,
                 "export_tracked": export_tracked,
                 "tracking_csv_path": tracking_csv_path,
@@ -483,7 +500,7 @@ class LabelmeJsonToCsvDialog(QDialog):
             QApplication.processEvents()
 
     def _on_conversion_succeeded(self, payload: object) -> None:
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or payload.get("cancelled"):
             return
         zone_message = payload.get("zone_message")
         if zone_message:
@@ -505,24 +522,35 @@ class LabelmeJsonToCsvDialog(QDialog):
         QMessageBox.critical(self, "Error", f"An error occurred: {error_text}")
 
     def _on_conversion_finished(self) -> None:
+        self._stop_event = None
         if self._worker is not None:
             self._worker.deleteLater()
             self._worker = None
         self._refresh_ui_state()
 
-    def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+    def _stop_and_retire_worker(self, wait_ms: int = 1500) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+            self._stop_event = None
         worker = self._worker
         self._worker = None
         if worker is not None:
             retire_worker_thread(
                 worker,
-                wait_ms=1500,
+                wait_ms=wait_ms,
                 disconnect_pairs=(
                     (worker.succeeded, self._on_conversion_succeeded),
                     (worker.failed, self._on_conversion_failed),
                     (worker.finished, self._on_conversion_finished),
                 ),
             )
+
+    def reject(self) -> None:
+        self._stop_and_retire_worker(wait_ms=1500)
+        super().reject()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        self._stop_and_retire_worker(wait_ms=1500)
         super().closeEvent(event)
 
 

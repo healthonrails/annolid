@@ -6,17 +6,22 @@ https://www.aicrowd.com/showcase/getting-started-mouse-triplets-video-data
 from collections import Counter, OrderedDict, defaultdict
 import codecs
 import os
+from pathlib import Path
 import pickle
 from typing import Any
-import cv2
 import numpy as np
 from numpy.lib import format as _np_format
 
-import torch
-import torchvision.transforms as T
-from annolid.gui.shape import Shape
-from annolid.data.videos import CV2Video
-from annolid.annotation.keypoints import save_labels
+from annolid.datasets._utils import sanitize_filename_component
+
+_DEFAULT_MABE_LABELS_PATH = (
+    Path(__file__).resolve().parents[1] / "annotation" / "mabe_2022_labels.txt"
+)
+_KEYPOINT_NAMES_CACHE: dict[str, dict[int, str]] = {}
+
+# Lazy-loaded module hooks (exposed at module level for clean dependency injection / testing).
+CV2Video: Any = None
+save_labels: Any = None
 
 
 _SAFE_NPY_BUILTINS: dict[str, Any] = {
@@ -205,25 +210,29 @@ def keypoints_dist_from_prev_frame(keypoint_sequence):
     return _kpts_diff
 
 
-def number_to_keypoint_names(labels_text="./annolid/annotation/mabe_2022_labels.txt"):
-    """load MABA2022 keypoints names
-
-    Args:
-        labels_text (str, optional): labels file contains the name of keypoints
-        . Defaults to './annolid/annotation/mabe_2022_labels.txt'.
-
-    Returns:
-        dict: dict with id and name pairs
-    """
-    num_to_keypoints = {}
-    with open(labels_text, encoding="utf-8") as ml:
+def number_to_keypoint_names(labels_text=None):
+    """Load MABe2022 keypoint names with package-relative fallback and caching."""
+    if labels_text is None:
+        resolved = _DEFAULT_MABE_LABELS_PATH
+    else:
+        cand = Path(labels_text)
+        resolved = cand if cand.is_file() else _DEFAULT_MABE_LABELS_PATH
+    cache_key = str(resolved.resolve()) if resolved.exists() else str(resolved)
+    cached = _KEYPOINT_NAMES_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    num_to_keypoints: dict[int, str] = {}
+    with open(resolved, encoding="utf-8") as ml:
         names = list(ml.readlines())
         for i, name in enumerate(names[2:]):
             num_to_keypoints[i] = name.strip()
+    _KEYPOINT_NAMES_CACHE[cache_key] = dict(num_to_keypoints)
     return num_to_keypoints
 
 
 def _polygon_shape_from_points(points, label_name, scale_factor=224 / 512):
+    from annolid.gui.shape import Shape
+
     shape = Shape(label=label_name, shape_type="polygon", flags={})
     for x, y in points * scale_factor:
         if x > 0 and y > 0:
@@ -234,6 +243,8 @@ def _polygon_shape_from_points(points, label_name, scale_factor=224 / 512):
 def keypoints_to_shapes(
     poses, animal_name="mouse", estimate_animal_mask=True, scale_factor=224 / 512
 ):
+    from annolid.gui.shape import Shape
+
     keypoint_names = number_to_keypoint_names()
     label_list = []
     for aid, pose in enumerate(poses):
@@ -246,7 +257,7 @@ def keypoints_to_shapes(
                     )
                     label_list.append(animal_shape)
 
-            except TypeError as err:
+            except (TypeError, ValueError) as err:
                 print(err)
 
         for pid, point in enumerate(pose):
@@ -258,12 +269,8 @@ def keypoints_to_shapes(
     return label_list
 
 
-class MabeVideoDataset(torch.utils.data.Dataset):
-    """
-    Reads all frames from video files with frame skip
-    modified from:
-    https://www.aicrowd.com/showcase/getting-started-mouse-triplets-video-data
-    """
+class MabeVideoDataset:
+    """Reads frames from MABe2022 video files with RGB conversion and frame skip."""
 
     def __init__(
         self,
@@ -273,28 +280,25 @@ class MabeVideoDataset(torch.utils.data.Dataset):
         num_frames_per_clip=1800,
         image_size=(224, 224),
     ):
-        """
-        Initializing the dataset with images and labels
-        """
+        import torchvision.transforms as T
+
         self.videofolder = videofolder
         self.frame_number_map = frame_number_map
         self.video_keys = list(frame_number_map.keys())
-        # For every frame read, skip <frame_skip> frames after that
-        self.frame_skip = frame_skip
-        self.num_frames_per_clip = num_frames_per_clip
-        self.image_size = image_size
+        self.frame_skip = int(frame_skip)
+        self.num_frames_per_clip = int(num_frames_per_clip)
+        self.image_size = tuple(image_size)
 
-        assert num_frames_per_clip % (frame_skip + 1) == 0, (
-            "frame_skip+1 should exactly divide frame number map"
-        )
-        self.num_frames = num_frames_per_clip // (self.frame_skip + 1)
+        if self.num_frames_per_clip % (self.frame_skip + 1) != 0:
+            raise ValueError("frame_skip+1 should exactly divide num_frames_per_clip")
+        self.num_frames = self.num_frames_per_clip // (self.frame_skip + 1)
 
         from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
 
         self.transform = T.Compose(
             [
                 T.ToTensor(),
-                # T.Resize(image_size), # Add this if using full sized videos
+                T.Resize(self.image_size, antialias=True),
                 T.Normalize(mean=list(IMAGENET_MEAN), std=list(IMAGENET_STD)),
             ]
         )
@@ -303,31 +307,32 @@ class MabeVideoDataset(torch.utils.data.Dataset):
         return len(self.frame_number_map)
 
     def __getitem__(self, idx):
-        video_name = self.video_keys[idx]
+        import cv2
+        import torch
 
+        video_name = sanitize_filename_component(self.video_keys[idx], fallback="video")
         video_path = os.path.join(self.videofolder, video_name + ".avi")
-        if not os.path.exists(video_path):
-            # raise FileNotFoundError(video_path)
-            print("File not found", video_path)
-            return torch.zeros(
-                (self.num_frames, 3, *self.image_size), dtype=torch.float32
-            )
-
-        cap = cv2.VideoCapture(video_path)
         frame_array = torch.zeros(
             (self.num_frames, 3, *self.image_size), dtype=torch.float32
         )
+        if not os.path.exists(video_path):
+            return frame_array
+
+        cap = cv2.VideoCapture(video_path)
         try:
             if not cap.isOpened():
                 return frame_array
+            step = self.frame_skip + 1
             for array_idx, frame_idx in enumerate(
-                range(0, self.num_frames_per_clip, self.frame_skip + 1)
+                range(0, self.num_frames_per_clip, step)
             ):
-                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                if step > 1:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
                 success, frame = cap.read()
-                if success and frame is not None:
-                    frame_tensor = self.transform(frame)
-                    frame_array[array_idx] = frame_tensor
+                if not success or frame is None:
+                    break
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                frame_array[array_idx] = self.transform(rgb)
         finally:
             cap.release()
 
@@ -335,8 +340,10 @@ class MabeVideoDataset(torch.utils.data.Dataset):
 
 
 def pose_to_mask(pose):
-    hull_mask = cv2.convexHull(pose)
-    return hull_mask
+    import cv2
+
+    arr = np.asarray(pose, dtype=np.float32)
+    return cv2.convexHull(arr)
 
 
 def points_to_labelme(
@@ -348,62 +355,80 @@ def points_to_labelme(
     number_to_class=None,
     min_points=9,
 ):
-    """convert pose keypoints to labelme json files for a video
+    """Convert pose keypoints to LabelMe JSON files for a video."""
+    import cv2
 
-    Args:
-        video_file (str): video file path
-        seq (str): sequence id like xxxxx
-        userTrain_data (dict): dict contains the training data
-        dest_dir (str, optional): result dir contains label json files. Defaults to '/data/label_jsons'.
-        skip_num (int, optional): number of frames to skip. Defaults to 20.
-        number_to_class (dict, optional): dict maps numbers to class e.g. {0:lighting, 1:chase}. Defaults to None.
-        min_points (int,optional): min number of points to respenset polygon. Defaults to 9
-    """
+    video_cls = CV2Video
+    if video_cls is None:
+        from annolid.data.videos import CV2Video as _CV2Video
+
+        video_cls = _CV2Video
+    save_fn = save_labels
+    if save_fn is None:
+        from annolid.annotation.keypoints import save_labels as _save_labels
+
+        save_fn = _save_labels
+
     os.makedirs(dest_dir, exist_ok=True)
-    vfs = CV2Video(video_file)
+    safe_seq = sanitize_filename_component(seq, fallback="sequence")
+    vfs = video_cls(video_file)
     try:
         width = vfs.get_width()
         height = vfs.get_height()
         if number_to_class is None:
-            number_to_class = {i: s for i, s in enumerate(userTrain_data["vocabulary"])}
+            number_to_class = {
+                i: s for i, s in enumerate(userTrain_data.get("vocabulary", []))
+            }
         single_sequence = userTrain_data["sequences"][seq]
         keypoint_sequence = single_sequence["keypoints"]
         annos = single_sequence["annotations"]
+        scale_factor = (
+            float(min(width, height)) / 512.0 if min(width, height) > 0 else 224 / 512
+        )
         for i in range(vfs.total_frames()):
-            if i % skip_num == 0 or annos[0, i] == 1:
+            active_class_idx = None
+            if annos is not None and i < annos.shape[1]:
+                for cls_idx in range(annos.shape[0]):
+                    if annos[cls_idx, i] == 1:
+                        active_class_idx = cls_idx
+                        break
+            if i % skip_num == 0 or active_class_idx == 0:
                 frame = vfs.load_frame(i)
                 if frame is None:
                     continue
                 try:
                     pose = keypoint_sequence[i]
                 except IndexError:
-                    print("out of index", i, video_file)
                     continue
-                label_list = keypoints_to_shapes(pose)
+                try:
+                    label_list = keypoints_to_shapes(pose, scale_factor=scale_factor)
+                except TypeError:
+                    label_list = keypoints_to_shapes(pose)
                 combined_pose = pose.reshape(-1, 2)
                 hull_mask = pose_to_mask(combined_pose)
-                if annos[0, i] == 1:
-                    label = "chase"
-                elif annos[1, i] == 1:
-                    label = "lights"
+                if active_class_idx is not None:
+                    label = number_to_class.get(
+                        active_class_idx, f"class_{active_class_idx}"
+                    )
                 else:
                     label = "background"
                 points = hull_mask.squeeze()
-                if points.shape[0] >= min_points:
-                    shapes = _polygon_shape_from_points(points, label)
+                if points.ndim == 2 and points.shape[0] >= min_points:
+                    shapes = _polygon_shape_from_points(
+                        points, label, scale_factor=scale_factor
+                    )
                     label_list.append(shapes)
-                    filename = os.path.join(dest_dir, seq + "_" + str(i) + ".png")
-                    if not os.path.exists(filename):
+                    out_png = Path(dest_dir) / f"{safe_seq}_{i}.png"
+                    if not out_png.exists():
                         frame_bgr = (
                             cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
                             if frame.ndim == 3 and frame.shape[2] == 3
                             else frame
                         )
-                        cv2.imwrite(filename, frame_bgr)
-                    img_path = os.path.basename(filename)
-                    save_labels(
-                        filename.replace(".png", ".json"),
-                        img_path,
+                        cv2.imwrite(str(out_png), frame_bgr)
+                    save_fn(
+                        str(out_png.with_suffix(".json")),
+                        out_png.name,
                         label_list,
                         height,
                         width,
@@ -419,8 +444,7 @@ def main(user_train_path, video_folder, dest_dir="/data/label_jsons"):
     os.makedirs(dest_dir, exist_ok=True)
     seqs = list(userTrain_data["sequences"].keys())
     for seq in seqs:
-        video_file = os.path.join(video_folder, seq + ".avi")
+        safe_seq = sanitize_filename_component(seq, fallback="sequence")
+        video_file = os.path.join(video_folder, safe_seq + ".avi")
         if os.path.exists(video_file):
             points_to_labelme(video_file, seq, userTrain_data, dest_dir)
-        else:
-            print("not existing", video_file)

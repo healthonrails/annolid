@@ -42,11 +42,19 @@ class ConvertCOODialog(QtWidgets.QDialog):
         self.num_train_frames: float = 0.7  # ratio for labelme2coco.convert(...)
         self.output_mode: str = "segmentation"
         self.pose_schema_path: Optional[str] = None
+        self.recursive: bool = False
 
-        self._cached_scan: Optional[Tuple[Path, int, int, int, int]] = None
-        self._last_disk_frames: Set[int] = set()
+        self._cached_scan: Optional[Tuple[Path, bool, int, int, int, int]] = None
+        self._last_disk_frames: Set[Tuple[Path, int]] = set()
         self._last_disk_images: Set[Path] = set()
         self._summary_tone: str = "muted"
+        self._last_auto_out_dir: str = ""
+        self._last_auto_pose_schema: str = ""
+
+        self._scan_debounce_timer = QtCore.QTimer(self)
+        self._scan_debounce_timer.setSingleShot(True)
+        self._scan_debounce_timer.setInterval(250)
+        self._scan_debounce_timer.timeout.connect(self._apply_annotation_dir_change)
 
         self._build_ui()
         self._connect_signals()
@@ -147,6 +155,12 @@ class ConvertCOODialog(QtWidgets.QDialog):
         pose_row.addWidget(pose_btn)
         form.addRow("Pose schema:", self._wrap_row(pose_row))
 
+        self.recursive_check = QtWidgets.QCheckBox(
+            "Search subdirectories recursively", self
+        )
+        self.recursive_check.setChecked(False)
+        form.addRow("", self.recursive_check)
+
         main.addLayout(form)
 
         self.summary_label = QtWidgets.QLabel(self)
@@ -174,9 +188,11 @@ class ConvertCOODialog(QtWidgets.QDialog):
 
     def _connect_signals(self) -> None:
         self.anno_dir_edit.textChanged.connect(self._on_annotation_dir_changed)
+        self.anno_dir_edit.editingFinished.connect(self._flush_annotation_dir_change)
         self.out_dir_edit.textChanged.connect(self._update_summary)
         self.labels_edit.textChanged.connect(self._update_summary)
         self.pose_schema_edit.textChanged.connect(self._update_summary)
+        self.recursive_check.toggled.connect(self._on_recursive_toggled)
         self.train_slider.valueChanged.connect(self.train_percent_spin.setValue)
         self.train_percent_spin.valueChanged.connect(self.train_slider.setValue)
         self.train_percent_spin.valueChanged.connect(self._update_summary)
@@ -232,37 +248,70 @@ class ConvertCOODialog(QtWidgets.QDialog):
 
     def _on_annotation_dir_changed(self) -> None:
         self._cached_scan = None
+        if self.anno_dir_edit.hasFocus():
+            self._scan_debounce_timer.start()
+            return
+        self._scan_debounce_timer.stop()
+        self._apply_annotation_dir_change()
+
+    def _flush_annotation_dir_change(self) -> None:
+        if self._scan_debounce_timer.isActive():
+            self._scan_debounce_timer.stop()
+            self._apply_annotation_dir_change()
+
+    def _apply_annotation_dir_change(self) -> None:
+        self._cached_scan = None
         self._auto_fill_output_dir()
         self._auto_fill_pose_schema()
         self._update_summary()
 
+    def _on_recursive_toggled(self) -> None:
+        self._cached_scan = None
+        self._update_summary()
+
     def _auto_fill_pose_schema(self) -> None:
-        if self.pose_schema_edit.text().strip():
+        current = self.pose_schema_edit.text().strip()
+        if current and current != self._last_auto_pose_schema:
             return
         src = self.anno_dir_edit.text().strip()
         if not src:
+            if current == self._last_auto_pose_schema:
+                self.pose_schema_edit.clear()
+                self._last_auto_pose_schema = ""
             return
         found = find_pose_schema_in_dir(src)
         if found is not None:
-            self.pose_schema_edit.setText(str(found))
+            new_val = str(found)
+            self._last_auto_pose_schema = new_val
+            self.pose_schema_edit.setText(new_val)
+        elif current == self._last_auto_pose_schema:
+            self.pose_schema_edit.clear()
+            self._last_auto_pose_schema = ""
 
     def _auto_fill_output_dir(self) -> None:
-        if self.out_dir_edit.text().strip():
+        current = self.out_dir_edit.text().strip()
+        if current and current != self._last_auto_out_dir:
             return
         src = self.anno_dir_edit.text().strip()
         if not src:
             return
         src_path = Path(src).expanduser()
-        self.out_dir_edit.setText(
-            str(src_path.parent / f"{src_path.name}_coco_dataset")
-        )
+        new_val = str(src_path.parent / f"{src_path.name}_coco_dataset")
+        self._last_auto_out_dir = new_val
+        self.out_dir_edit.setText(new_val)
 
     def _count_valid_pairs(self, annotation_dir: Path) -> tuple[int, int]:
         total_json = 0
         valid_pairs = 0
-        disk_frames: Set[int] = set()
+        disk_frames: Set[Tuple[Path, int]] = set()
         disk_images: Set[Path] = set()
-        for jf in sorted(annotation_dir.glob("*.json")):
+        recursive = bool(self.recursive_check.isChecked())
+        json_iter = (
+            sorted(annotation_dir.rglob("*.json"))
+            if recursive
+            else sorted(annotation_dir.glob("*.json"))
+        )
+        for jf in json_iter:
             if is_non_annotation_json(jf) or is_non_labelme_json(jf):
                 continue
             total_json += 1
@@ -279,7 +328,7 @@ class ConvertCOODialog(QtWidgets.QDialog):
                 valid_pairs += 1
                 m_f = _FRAME_SUFFIX_RE.search(jf.stem)
                 if m_f:
-                    disk_frames.add(int(m_f.group(1)))
+                    disk_frames.add((_resolve_dir_safe(jf.parent), int(m_f.group(1))))
                 if image_path is not None and image_path.exists():
                     disk_images.add(image_path.resolve())
         self._last_disk_frames = disk_frames
@@ -290,16 +339,23 @@ class ConvertCOODialog(QtWidgets.QDialog):
         self,
         annotation_dir: Path,
         *,
-        disk_frames: Set[int],
+        disk_frames: Set[Tuple[Path, int]],
         disk_image_paths: Set[Path],
     ) -> tuple[int, int]:
-        ndjson_files = sorted(annotation_dir.glob("*_annotations.ndjson"))
+        recursive = bool(self.recursive_check.isChecked())
+        ndjson_files = (
+            sorted(annotation_dir.rglob("*_annotations.ndjson"))
+            if recursive
+            else sorted(annotation_dir.glob("*_annotations.ndjson"))
+        )
         valid_store_frames = 0
         suffix_len = len(AnnotationStore.STORE_SUFFIX)
-        seen_frames = set(disk_frames)
+        seen_frames: Set[Tuple[Path, int]] = set(disk_frames)
         seen_images = set(disk_image_paths)
         for store_path in ndjson_files:
-            prefix = store_path.name[:-suffix_len] or annotation_dir.name
+            store_dir = store_path.parent
+            store_dir_key = _resolve_dir_safe(store_dir)
+            prefix = store_path.name[:-suffix_len] or store_dir.name
             try:
                 records = AnnotationStore(store_path).iter_records()
             except Exception:
@@ -309,12 +365,13 @@ class ConvertCOODialog(QtWidgets.QDialog):
                     frame_num = int(fno)
                 except (TypeError, ValueError):
                     continue
-                if frame_num in seen_frames:
+                frame_key = (store_dir_key, frame_num)
+                if frame_key in seen_frames:
                     continue
                 rec = records[fno]
                 if not isinstance(rec, dict):
                     continue
-                synthetic_json = annotation_dir / f"{prefix}_{frame_num:09d}.json"
+                synthetic_json = store_dir / f"{prefix}_{frame_num:09d}.json"
                 image_path = resolve_image_path(synthetic_json, payload=rec)
                 has_image = (image_path is not None and image_path.exists()) or bool(
                     rec.get("imageData")
@@ -326,7 +383,7 @@ class ConvertCOODialog(QtWidgets.QDialog):
                     continue
                 if resolved_img is not None:
                     seen_images.add(resolved_img)
-                seen_frames.add(frame_num)
+                seen_frames.add(frame_key)
                 valid_store_frames += 1
         return valid_store_frames, len(ndjson_files)
 
@@ -334,12 +391,14 @@ class ConvertCOODialog(QtWidgets.QDialog):
         self, annotation_dir: Path, *, force_refresh: bool = False
     ) -> tuple[int, int, int, int]:
         resolved = _resolve_dir_safe(annotation_dir)
+        recursive = bool(self.recursive_check.isChecked())
         if (
             not force_refresh
             and self._cached_scan is not None
             and self._cached_scan[0] == resolved
+            and self._cached_scan[1] == recursive
         ):
-            _, total_json, valid_pairs, valid_store_frames, ndjson_count = (
+            _, _rec, total_json, valid_pairs, valid_store_frames, ndjson_count = (
                 self._cached_scan
             )
             return total_json, valid_pairs, valid_store_frames, ndjson_count
@@ -353,6 +412,7 @@ class ConvertCOODialog(QtWidgets.QDialog):
 
         self._cached_scan = (
             resolved,
+            recursive,
             total_json,
             valid_pairs,
             valid_store_frames,
@@ -492,4 +552,5 @@ class ConvertCOODialog(QtWidgets.QDialog):
         self.out_dir = str(Path(output_dir).expanduser()) if output_dir else None
         self.num_train_frames = float(self.train_percent_spin.value()) / 100.0
         self.output_mode = str(self.mode_combo.currentData() or "segmentation")
+        self.recursive = bool(self.recursive_check.isChecked())
         super().accept()

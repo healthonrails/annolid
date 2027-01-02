@@ -287,6 +287,12 @@ class LifecycleMixin:
                 self.ai_chat_manager.cleanup()
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed cleaning up AI chat manager: %s", exc)
+        export_ctrl = getattr(self, "_export_workflow_controller", None)
+        if export_ctrl is not None and callable(getattr(export_ctrl, "cleanup", None)):
+            try:
+                export_ctrl.cleanup()
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed cleaning up export workflow controller: %s", exc)
         sim_ctrl = getattr(self, "_simulation_viewer_controller", None)
         if sim_ctrl is not None and callable(getattr(sim_ctrl, "shutdown", None)):
             try:

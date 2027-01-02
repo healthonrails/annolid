@@ -22,10 +22,16 @@ from annolid.utils.body_part_shapes import (
     is_body_part_shape_payload,
 )
 from annolid.utils.zone_shapes import is_zone_shape_payload
+from annolid.datasets._utils import probe_image_size
+from annolid.datasets.labelme_collection import (
+    is_non_labelme_json,
+    resolve_image_path,
+)
 from annolid.utils.annotation_store import (
     AnnotationStore,
     AnnotationStoreError,
     _record_to_labelme_payload,
+    iter_annotation_stores_in_dir,
     load_labelme_json,
 )
 from annolid.utils.logger import logger
@@ -112,24 +118,53 @@ def _extract_frame_number_from_json_name(file_name: str) -> int | None:
 def _collect_annotation_files(
     json_folder_path: Path, *, max_valid_frame: int | None = None
 ) -> list[str]:
-    disk_files = sorted(f for f in os.listdir(json_folder_path) if f.endswith(".json"))
-    disk_frame_numbers: set[int] = set()
+    disk_files = sorted(
+        f
+        for f in os.listdir(json_folder_path)
+        if f.endswith(".json") and not is_non_labelme_json(json_folder_path / f)
+    )
+    disk_frames_by_prefix: dict[str, set[int]] = {}
+    all_disk_frames: set[int] = set()
     combined: list[str] = []
     for name in disk_files:
         frame = _extract_frame_number_from_json_name(name)
         if frame is not None:
-            disk_frame_numbers.add(int(frame))
+            all_disk_frames.add(int(frame))
+            stem = Path(name).stem
+            match = re.search(r"(\d+)$", stem)
+            prefix = stem[: match.start()].rstrip("_-") if match else ""
+            disk_frames_by_prefix.setdefault(prefix, set()).add(int(frame))
         combined.append(name)
 
-    store = AnnotationStore.for_frame_path(
-        json_folder_path / f"{json_folder_path.name}_000000000.json"
-    )
-    if store.store_path.exists():
-        for frame in sorted(store.iter_frame_numbers_fast()):
+    suffix_len = len(AnnotationStore.STORE_SUFFIX)
+    seen_virtual_names = set(combined)
+    stores = iter_annotation_stores_in_dir(json_folder_path, recursive=False)
+    single_store = len(stores) == 1
+    for store_path in stores:
+        prefix = store_path.name[:-suffix_len] or json_folder_path.name
+        disk_frames = (
+            all_disk_frames
+            if single_store
+            else (
+                disk_frames_by_prefix.get(prefix, set())
+                | disk_frames_by_prefix.get("", set())
+            )
+        )
+        try:
+            frame_numbers = sorted(
+                AnnotationStore(store_path).iter_frame_numbers_fast()
+            )
+        except Exception:
+            continue
+        for frame in frame_numbers:
             frame_int = int(frame)
-            if frame_int in disk_frame_numbers:
+            if frame_int in disk_frames:
                 continue
-            combined.append(f"{json_folder_path.name}_{frame_int:09d}.json")
+            virtual_name = f"{prefix}_{frame_int:09d}.json"
+            if virtual_name in seen_virtual_names:
+                continue
+            seen_virtual_names.add(virtual_name)
+            combined.append(virtual_name)
 
     combined.sort(
         key=lambda name: (
@@ -225,17 +260,17 @@ def _latest_annotation_source_mtime_ns(
     json_folder_path: Path,
     json_files: list[str] | None = None,
 ) -> int:
-    """Return the latest mtime_ns across disk JSONs, AnnotationStore, and zone specs."""
+    """Return the latest mtime_ns across disk JSONs, AnnotationStores, and zone specs."""
     latest_ns = -1
-    try:
-        store = AnnotationStore.for_frame_path(
-            json_folder_path / f"{json_folder_path.name}_000000000.json"
-        )
-        if store.store_path.exists():
-            latest_ns = max(latest_ns, int(store.store_path.stat().st_mtime_ns))
-        latest_ns = max(latest_ns, int(store.buffered_mtime_ns()))
-    except OSError:
-        pass
+    for store_path in iter_annotation_stores_in_dir(json_folder_path, recursive=False):
+        try:
+            if store_path.exists():
+                latest_ns = max(latest_ns, int(store_path.stat().st_mtime_ns))
+            buf_ns = int(AnnotationStore(store_path).buffered_mtime_ns())
+            if buf_ns >= 0:
+                latest_ns = max(latest_ns, buf_ns)
+        except OSError:
+            continue
 
     zone_file_candidate = (
         json_folder_path.parent / f"{json_folder_path.name}_zones.json"
@@ -249,7 +284,9 @@ def _latest_annotation_source_mtime_ns(
     if json_files is not None:
         candidates = (json_folder_path / name for name in json_files)
     else:
-        candidates = json_folder_path.glob("*.json")
+        candidates = (
+            p for p in json_folder_path.glob("*.json") if not is_non_labelme_json(p)
+        )
     for candidate in candidates:
         try:
             if candidate.exists():
@@ -473,10 +510,16 @@ def _extract_shape_csv_geometry(shape: dict, *, shape_type: str, img_shape):
             or len(b) < 2
         ):
             return None
-        x1 = min(float(a[0]), float(b[0]))
-        y1 = min(float(a[1]), float(b[1]))
-        x2 = max(float(a[0]), float(b[0]))
-        y2 = max(float(a[1]), float(b[1]))
+        try:
+            ax, ay, bx, by = float(a[0]), float(a[1]), float(b[0]), float(b[1])
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in (ax, ay, bx, by)):
+            return None
+        x1 = min(ax, bx)
+        y1 = min(ay, by)
+        x2 = max(ax, bx)
+        y2 = max(ay, by)
         cx = (x1 + x2) / 2.0
         cy = (y1 + y2) / 2.0
         return x1, y1, x2, y2, cx, cy, cx, cy, ""
@@ -487,8 +530,13 @@ def _extract_shape_csv_geometry(shape: dict, *, shape_type: str, img_shape):
         point = points[0]
         if not isinstance(point, (list, tuple)) or len(point) < 2:
             return None
-        x = float(point[0])
-        y = float(point[1])
+        try:
+            x = float(point[0])
+            y = float(point[1])
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
         return x, y, x, y, x, y, x, y, ""
 
     if shape_type == "mask" and shape.get("mask") is not None:
@@ -508,17 +556,67 @@ def _extract_shape_csv_geometry(shape: dict, *, shape_type: str, img_shape):
         cy = float(np.mean(ys)) if len(ys) else float((y1 + y2) / 2.0)
         return x1, y1, x2, y2, cx, cy, cx, cy, segmentation
 
-    if (shape_type == "circle" and len(points) >= 2) or len(points) > 2:
-        if shape_type == "circle" and (
-            not isinstance(points[0], (list, tuple))
-            or not isinstance(points[1], (list, tuple))
-            or len(points[0]) < 2
-            or len(points[1]) < 2
-        ):
+    if shape_type in {"line", "linestrip"} and len(points) >= 2:
+        finite_pts = []
+        for pt in points:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                continue
+            try:
+                px, py = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(px) and math.isfinite(py):
+                finite_pts.append([px, py])
+        if len(finite_pts) < 2:
             return None
         mask = convert_shape_to_mask(
             img_shape,
-            points,
+            finite_pts,
+            shape_type=shape_type,
+        )
+        bboxs = masks_to_bboxes(mask[None, :, :])
+        segmentation = binary_mask_to_coco_rle(mask)
+        if len(bboxs) <= 0:
+            return None
+        x1, y1, x2, y2 = bboxs[0]
+        ys, xs = np.nonzero(mask)
+        cx = float(np.mean(xs)) if len(xs) else float((x1 + x2) / 2.0)
+        cy = float(np.mean(ys)) if len(ys) else float((y1 + y2) / 2.0)
+        return x1, y1, x2, y2, cx, cy, cx, cy, segmentation
+
+    if (shape_type == "circle" and len(points) >= 2) or len(points) > 2:
+        if shape_type == "circle":
+            if (
+                not isinstance(points[0], (list, tuple))
+                or not isinstance(points[1], (list, tuple))
+                or len(points[0]) < 2
+                or len(points[1]) < 2
+            ):
+                return None
+            try:
+                c0x, c0y = float(points[0][0]), float(points[0][1])
+                c1x, c1y = float(points[1][0]), float(points[1][1])
+            except (TypeError, ValueError):
+                return None
+            if not all(math.isfinite(v) for v in (c0x, c0y, c1x, c1y)):
+                return None
+            clean_points = [[c0x, c0y], [c1x, c1y]]
+        else:
+            clean_points = []
+            for pt in points:
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    continue
+                try:
+                    px, py = float(pt[0]), float(pt[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(px) and math.isfinite(py):
+                    clean_points.append([px, py])
+            if len(clean_points) < 3:
+                return None
+        mask = convert_shape_to_mask(
+            img_shape,
+            clean_points,
             shape_type=shape_type or None,
         )
         bboxs = masks_to_bboxes(mask[None, :, :])
@@ -526,13 +624,27 @@ def _extract_shape_csv_geometry(shape: dict, *, shape_type: str, img_shape):
         if len(bboxs) <= 0:
             return None
         if shape_type == "circle":
-            cx, cy = float(points[0][0]), float(points[0][1])
+            cx, cy = float(clean_points[0][0]), float(clean_points[0][1])
         else:
-            cx, cy = polygon_center(points)
+            cx, cy = polygon_center(clean_points)
+            if not (math.isfinite(float(cx)) and math.isfinite(float(cy))):
+                ys, xs = np.nonzero(mask)
+                cx = (
+                    float(np.mean(xs))
+                    if len(xs)
+                    else float((bboxs[0][0] + bboxs[0][2]) / 2.0)
+                )
+                cy = (
+                    float(np.mean(ys))
+                    if len(ys)
+                    else float((bboxs[0][1] + bboxs[0][3]) / 2.0)
+                )
         x1, y1, x2, y2 = bboxs[0]
         try:
             stored_cx = float(shape.get("cx"))
             stored_cy = float(shape.get("cy"))
+            if not (math.isfinite(stored_cx) and math.isfinite(stored_cy)):
+                stored_cx, stored_cy = cx, cy
         except (TypeError, ValueError):
             stored_cx = cx
             stored_cy = cy
@@ -719,20 +831,24 @@ def convert_json_to_csv(
             csv_writer = csv.writer(csv_output)
             csv_writer.writerow(csv_header)
 
-        # Preload deduplicated AnnotationStore records once to avoid O(N)
-        # per-frame FileNotFoundError + file seek cycles on persist_json=False runs.
-        store_records: dict[int, dict] = {}
-        try:
-            active_store = AnnotationStore.for_frame_path(
-                json_folder_path / f"{json_folder_path.name}_000000000.json"
-            )
-            if active_store.store_path.exists():
-                store_records = active_store.iter_records()
-        except Exception:
-            store_records = {}
+        # Preload deduplicated AnnotationStore records once across all stores in
+        # the folder to avoid O(N) per-frame misses on persist_json=False runs.
+        store_records_by_name: dict[str, dict] = {}
+        suffix_len = len(AnnotationStore.STORE_SUFFIX)
+        for store_path in iter_annotation_stores_in_dir(
+            json_folder_path, recursive=False
+        ):
+            prefix = store_path.name[:-suffix_len] or json_folder_path.name
+            try:
+                for fno, rec in AnnotationStore(store_path).iter_records().items():
+                    if isinstance(rec, dict):
+                        store_records_by_name[f"{prefix}_{int(fno):09d}.json"] = rec
+            except Exception:
+                continue
 
         total_files = len(json_files)
         num_processed_files = 0
+        tracked_frame_keys_seen: set[tuple[int, str, int]] = set()
         for json_file in tqdm(json_files, desc="Converting JSON files", unit="files"):
             if stop_event is not None and stop_event.is_set():
                 stopped = True
@@ -741,12 +857,7 @@ def convert_json_to_csv(
             if os.path.exists(json_path):
                 data = read_json_file(json_path)
             else:
-                inferred_frame = _extract_frame_number_from_json_name(json_file)
-                cached_rec = (
-                    store_records.get(inferred_frame)
-                    if inferred_frame is not None
-                    else None
-                )
+                cached_rec = store_records_by_name.get(json_file)
                 if isinstance(cached_rec, dict):
                     data = _record_to_labelme_payload(cached_rec)
                 else:
@@ -770,6 +881,23 @@ def convert_json_to_csv(
             )
 
             if img_height is None or img_width is None:
+                img_path = resolve_image_path(Path(json_path), payload=data)
+                if img_path is not None and img_path.is_file():
+                    probed = probe_image_size(img_path)
+                    if probed is not None:
+                        img_width, img_height = probed
+            if img_height is None or img_width is None:
+                num_processed_files += 1
+                _report_progress(int((num_processed_files / total_files) * 100))
+                continue
+            try:
+                img_height = int(img_height)
+                img_width = int(img_width)
+            except (TypeError, ValueError):
+                num_processed_files += 1
+                _report_progress(int((num_processed_files / total_files) * 100))
+                continue
+            if img_height <= 0 or img_width <= 0:
                 num_processed_files += 1
                 _report_progress(int((num_processed_files / total_files) * 100))
                 continue
@@ -827,9 +955,10 @@ def convert_json_to_csv(
                         ]
                     )
                 if should_track_frame and instance_name and not is_zone_shape:
-                    key = (frame_number, instance_name)
-                    if key not in tracked_seen:
-                        tracked_seen.add(key)
+                    dedup_key = (frame_number, instance_name, tracking_id)
+                    if dedup_key not in tracked_frame_keys_seen:
+                        tracked_frame_keys_seen.add(dedup_key)
+                        tracked_seen.add((frame_number, instance_name))
                         tracked_rows_to_append.append(
                             [
                                 frame_number,

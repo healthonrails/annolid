@@ -63,34 +63,6 @@ def _resolve_yaml_output_path(
     return resolved / default_path.name
 
 
-def _shape_counts_from_labelme(
-    json_paths: Sequence[Path], *, max_files: int = 200
-) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    inspected = 0
-    for json_path in json_paths:
-        if inspected >= int(max_files):
-            break
-        inspected += 1
-        try:
-            payload = load_labelme_json(json_path)
-        except Exception:
-            continue
-        if not isinstance(payload, dict):
-            continue
-        shapes = payload.get("shapes")
-        if not isinstance(shapes, list):
-            continue
-        for shape in shapes:
-            if not isinstance(shape, dict):
-                continue
-            shape_type = (
-                str(shape.get("shape_type") or "polygon").strip().lower() or "polygon"
-            )
-            counts[shape_type] = counts.get(shape_type, 0) + 1
-    return counts
-
-
 def _infer_coco_payload(dataset_root: Path) -> dict[str, object] | None:
     payload = build_coco_spec_from_dataset_path(dataset_root)
     if payload is None or not isinstance(payload, dict):
@@ -105,21 +77,38 @@ def _infer_coco_task(payload: dict[str, object], *, config_path: Path) -> str | 
         return None
 
 
-def _find_trainable_specs(dataset_root: Path) -> dict[str, str]:
+def _find_trainable_specs(
+    dataset_root: Path,
+    *,
+    allowed_read_roots: Sequence[Path] | None = None,
+) -> dict[str, str]:
     specs: dict[str, str] = {}
     labelme_spec = dataset_root / "labelme_spec.yaml"
     if labelme_spec.exists():
-        specs["labelme_spec"] = str(labelme_spec.resolve())
+        resolved = _validate_read_path_in_roots(
+            labelme_spec, allowed_read_roots, context="LabelMe spec"
+        )
+        specs["labelme_spec"] = str(resolved)
     coco_spec = dataset_root / "coco_spec.yaml"
     if coco_spec.exists():
-        specs["coco_spec"] = str(coco_spec.resolve())
+        resolved = _validate_read_path_in_roots(
+            coco_spec, allowed_read_roots, context="COCO spec"
+        )
+        specs["coco_spec"] = str(resolved)
     data_yaml = dataset_root / "data.yaml"
+    data_yaml_resolved: Path | None = None
     if data_yaml.exists():
-        specs["data_yaml"] = str(data_yaml.resolve())
+        data_yaml_resolved = _validate_read_path_in_roots(
+            data_yaml, allowed_read_roots, context="YOLO data.yaml"
+        )
+        specs["data_yaml"] = str(data_yaml_resolved)
     for candidate in sorted(dataset_root.rglob("data.yaml")):
-        if candidate.resolve() == data_yaml.resolve() if data_yaml.exists() else False:
+        resolved_cand = _validate_read_path_in_roots(
+            candidate, allowed_read_roots, context="Nested YOLO data.yaml"
+        )
+        if data_yaml_resolved is not None and resolved_cand == data_yaml_resolved:
             continue
-        specs.setdefault("nested_data_yaml", str(candidate.resolve()))
+        specs.setdefault("nested_data_yaml", str(resolved_cand))
         break
     return specs
 
@@ -418,6 +407,11 @@ def _validate_labelme_folder_images_in_roots(
 ) -> None:
     if not allowed_read_roots:
         return
+    for store_path in sorted(root.rglob("*_annotations.ndjson")):
+        if store_path.is_file() or store_path.is_symlink():
+            _validate_read_path_in_roots(
+                store_path, allowed_read_roots, context="AnnotationStore"
+            )
     for json_path in iter_labelme_json_files(root, recursive=True):
         _validate_read_path_in_roots(
             json_path, allowed_read_roots, context="LabelMe annotation"
@@ -434,6 +428,48 @@ def _validate_labelme_folder_images_in_roots(
             )
 
 
+def _validate_sleap_external_videos_in_roots(
+    sleap_file: Path,
+    *,
+    allowed_read_roots: Sequence[Path] | None,
+) -> None:
+    """Validate external video paths embedded inside a SLEAP ``.slp`` before reading frames."""
+    if not allowed_read_roots:
+        return
+    try:
+        from annolid.annotation.pose_interop.sleap import (
+            SleapH5Reader,
+            detect_sleap_h5_kind,
+        )
+
+        kind = detect_sleap_h5_kind(sleap_file)
+        if kind != "slp":
+            return
+        with SleapH5Reader(sleap_file) as reader:
+            raw_videos = reader._read_video_metadata_entries()
+    except Exception:
+        return
+
+    for entry in raw_videos:
+        if not isinstance(entry, dict):
+            continue
+        backend = entry.get("backend")
+        if not isinstance(backend, dict):
+            continue
+        raw_fn = str(backend.get("filename") or "").strip()
+        if not raw_fn or raw_fn == ".":
+            continue
+        cand = Path(raw_fn).expanduser()
+        resolved = (
+            cand.resolve()
+            if cand.is_absolute()
+            else (sleap_file.parent / cand).resolve()
+        )
+        _validate_read_path_in_roots(
+            resolved, allowed_read_roots, context="SLEAP embedded video path"
+        )
+
+
 def inspect_dataset_folder(
     dataset_root: Path,
     *,
@@ -445,7 +481,15 @@ def inspect_dataset_folder(
     if not root.is_dir():
         raise NotADirectoryError(f"Expected a dataset folder, got: {root}")
 
-    trainable_specs = _find_trainable_specs(root)
+    if allowed_read_roots:
+        _validate_read_path_in_roots(root, allowed_read_roots, context="Dataset folder")
+        for store_path in sorted(root.rglob("*_annotations.ndjson")):
+            if store_path.is_file() or store_path.is_symlink():
+                _validate_read_path_in_roots(
+                    store_path, allowed_read_roots, context="AnnotationStore"
+                )
+
+    trainable_specs = _find_trainable_specs(root, allowed_read_roots=allowed_read_roots)
     labelme_cfg = None
     if "labelme_spec" in trainable_specs:
         try:
@@ -470,6 +514,12 @@ def inspect_dataset_folder(
             coco_cfg = None
     else:
         coco_cfg = _infer_coco_payload(root)
+    if coco_cfg is not None and allowed_read_roots:
+        _validate_coco_payload_in_roots(
+            coco_cfg,
+            spec_dir=Path(coco_cfg_path).parent if coco_cfg_path else root,
+            allowed_read_roots=allowed_read_roots,
+        )
     inferred_coco_task = (
         _infer_coco_task(
             coco_cfg,
@@ -488,6 +538,10 @@ def inspect_dataset_folder(
     shape_sample_limit = 200
     sampled_files = 0
     for json_path in iter_labelme_json_files(root, recursive=True):
+        if allowed_read_roots:
+            _validate_read_path_in_roots(
+                json_path, allowed_read_roots, context="LabelMe annotation"
+            )
         try:
             payload = load_labelme_json(json_path)
         except Exception:
@@ -683,9 +737,7 @@ class AnnolidDatasetInspectTool(FunctionTool):
             )
             report = inspect_dataset_folder(
                 root,
-                allowed_read_roots=(
-                    self._allowed_read_roots if self._allowed_dir is not None else None
-                ),
+                allowed_read_roots=(self._allowed_read_roots or None),
             )
             return json.dumps({"ok": True, "dataset": report}, ensure_ascii=False)
         except Exception as exc:
@@ -744,10 +796,15 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                 "seed": {"type": "integer"},
                 "keypoint_names": {"type": "array", "items": {"type": "string"}},
                 "kpt_dims": {"type": "integer", "enum": [2, 3]},
-                "task": {"type": "string", "enum": ["auto", "pose", "segmentation"]},
+                "task": {
+                    "type": "string",
+                    "enum": ["auto", "detect", "segmentation", "pose"],
+                },
                 "dataset_name": {"type": "string"},
                 "output_dir": {"type": "string"},
                 "include_empty": {"type": "boolean"},
+                "group_by_source": {"type": "boolean"},
+                "pose_schema_path": {"type": "string"},
                 "labeled_data": {"type": "string"},
                 "instance_label": {"type": "string"},
                 "overwrite": {"type": "boolean"},
@@ -775,6 +832,8 @@ class AnnolidDatasetPrepareTool(FunctionTool):
         dataset_name: str = "YOLO_dataset",
         output_dir: str = "",
         include_empty: bool = False,
+        group_by_source: bool = False,
+        pose_schema_path: str = "",
         labeled_data: str = "labeled-data",
         instance_label: str = "mouse",
         overwrite: bool = False,
@@ -807,14 +866,11 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                 allowed_read_roots=self._allowed_read_roots,
             )
             mode_name = str(mode or "").strip().lower()
+            enforced_read_roots = self._allowed_read_roots or None
             if mode_name == "labelme_spec":
                 _validate_labelme_folder_images_in_roots(
                     root,
-                    allowed_read_roots=(
-                        self._allowed_read_roots
-                        if self._allowed_dir is not None
-                        else None
-                    ),
+                    allowed_read_roots=enforced_read_roots,
                 )
                 spec_root = (
                     _resolve_write_path(output_dir, allowed_dir=self._allowed_dir)
@@ -835,24 +891,27 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                         if str(name).strip()
                     ]
                     or None,
-                    kpt_dims=int(kpt_dims),
+                    kpt_dims=int(kpt_dims) if kpt_dims is not None else 3,
                     infer_flip_idx=True,
                     source="annolid_bot",
                 )
             elif mode_name == "yolo_from_labelme":
                 _validate_labelme_folder_images_in_roots(
                     root,
-                    allowed_read_roots=(
-                        self._allowed_read_roots
-                        if self._allowed_dir is not None
-                        else None
-                    ),
+                    allowed_read_roots=enforced_read_roots,
                 )
                 destination = (
                     _resolve_write_path(output_dir, allowed_dir=self._allowed_dir)
                     if str(output_dir or "").strip()
                     else _resolve_write_path(str(root), allowed_dir=self._allowed_dir)
                 )
+                resolved_pose_schema: Path | None = None
+                if str(pose_schema_path or "").strip():
+                    resolved_pose_schema = _resolve_read_path(
+                        pose_schema_path,
+                        allowed_dir=self._allowed_dir,
+                        allowed_read_roots=self._allowed_read_roots,
+                    )
                 if str(index_file or "").strip():
                     raw_index = Path(index_file).expanduser()
                     index_candidate = (
@@ -888,6 +947,7 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                     dedupe=True,
                     source="annolid_bot",
                 )
+                dims_val = int(kpt_dims) if kpt_dims is not None else 3
                 export_summary = build_yolo_dataset_from_index(
                     index_file=resolved_index_file,
                     output_dir=destination,
@@ -897,9 +957,12 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                     test_size=float(test_size),
                     task=str(task or "auto").strip().lower() or "auto",
                     include_empty=bool(include_empty),
-                    include_visibility=(int(kpt_dims or 3) == 3),
-                    seed=int(seed or 0),
+                    include_visibility=(dims_val == 3),
+                    pose_schema_path=resolved_pose_schema,
+                    group_by_source=bool(group_by_source),
+                    seed=int(seed) if seed is not None else 0,
                     overwrite=bool(overwrite),
+                    allowed_read_roots=enforced_read_roots,
                 )
                 result = {
                     "index_file": str(resolved_index_file.resolve()),
@@ -955,6 +1018,7 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                     pose_schema_out=schema_out_path,
                     pose_schema_preset=str(pose_schema_preset or "mouse"),
                     instance_separator=str(instance_separator or "_"),
+                    allowed_read_roots=enforced_read_roots,
                 )
                 if write_index:
                     index_summary = index_labelme_dataset(
@@ -990,6 +1054,9 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                     str(sleap_candidates[0]),
                     allowed_dir=self._allowed_dir,
                     allowed_read_roots=self._allowed_read_roots,
+                )
+                _validate_sleap_external_videos_in_roots(
+                    sleap_file, allowed_read_roots=enforced_read_roots
                 )
                 default_out = root / f"{sleap_file.stem.replace('.pkg', '')}_labelme"
                 dest_dir = (
@@ -1041,11 +1108,11 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                     raise ValueError(
                         "Could not infer a COCO dataset layout from dataset_folder."
                     )
-                if self._allowed_dir is not None:
+                if enforced_read_roots:
                     _validate_coco_payload_in_roots(
                         payload,
                         spec_dir=root,
-                        allowed_read_roots=self._allowed_read_roots,
+                        allowed_read_roots=enforced_read_roots,
                     )
                 spec_out = _resolve_yaml_output_path(
                     output_dir,
@@ -1066,107 +1133,15 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                     ),
                 }
             elif mode_name == "coco_to_yolo":
-                from annolid.utils.atomic_io import atomic_write_text
-
-                payload = build_coco_spec_from_dataset_path(root)
-                if payload is None:
-                    raise ValueError(
-                        "Could not infer a COCO dataset layout from dataset_folder."
-                    )
-                if self._allowed_dir is not None:
-                    _validate_coco_payload_in_roots(
-                        payload,
-                        spec_dir=root,
-                        allowed_read_roots=self._allowed_read_roots,
-                    )
-                if val_size is not None and float(val_size) > 0.0:
-                    payload["val_split"] = float(val_size)
-                if seed is not None:
-                    payload["val_seed"] = int(seed)
-                destination = (
-                    _resolve_write_path(output_dir, allowed_dir=self._allowed_dir)
-                    if str(output_dir or "").strip()
-                    else _resolve_write_path(
-                        str(root / "YOLO_dataset"), allowed_dir=self._allowed_dir
-                    )
+                result = self._execute_coco_to_yolo(
+                    root=root,
+                    output_dir=output_dir,
+                    val_size=val_size,
+                    seed=seed,
+                    task=task,
+                    overwrite=overwrite,
+                    enforced_read_roots=enforced_read_roots,
                 )
-                dest_resolved = destination.resolve()
-                root_resolved = root.resolve()
-                if (
-                    dest_resolved == root_resolved
-                    or dest_resolved in root_resolved.parents
-                ):
-                    raise ValueError(
-                        f"Refusing to materialize YOLO dataset into source COCO root or ancestor: {dest_resolved}"
-                    )
-                if (
-                    dest_resolved.exists()
-                    and not overwrite
-                    and any(dest_resolved.iterdir())
-                ):
-                    raise FileExistsError(
-                        f"Output directory already exists and is non-empty (overwrite=False): {dest_resolved}"
-                    )
-                root_is_writable = self._allowed_dir is None or _is_within_root(
-                    root_resolved, self._allowed_dir
-                )
-                if root_is_writable:
-                    spec_path = _resolve_write_path(
-                        str(root_resolved / "coco_spec.yaml"),
-                        allowed_dir=self._allowed_dir,
-                    )
-                else:
-                    # Place spec beside destination so materialize_coco_spec_as_yolo's
-                    # directory rebuild does not wipe the generated coco_spec.yaml.
-                    spec_path = _resolve_write_path(
-                        str(
-                            dest_resolved.parent
-                            / f"{dest_resolved.name}_coco_spec.yaml"
-                        ),
-                        allowed_dir=self._allowed_dir,
-                    )
-                spec_path.parent.mkdir(parents=True, exist_ok=True)
-                if overwrite or not spec_path.exists():
-                    atomic_write_text(
-                        spec_path,
-                        yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
-                        encoding="utf-8",
-                    )
-                if self._allowed_dir is not None:
-                    from .annolid_run import AnnolidRunTool
-
-                    AnnolidRunTool(
-                        allowed_dir=self._allowed_dir,
-                        allowed_read_roots=self._allowed_read_roots,
-                    )._validate_argv_paths(
-                        ["train", "yolo", "--data", str(spec_path)],
-                        working_dir=root_resolved,
-                        allow_mutation=False,
-                    )
-                req_task = str(task or "auto").strip().lower()
-                expected_task_arg = (
-                    None
-                    if req_task in {"", "auto"}
-                    else (
-                        "seg"
-                        if req_task in {"seg", "segment", "segmentation"}
-                        else (
-                            "detect"
-                            if req_task in {"detect", "detection"}
-                            else req_task
-                        )
-                    )
-                )
-                data_yaml = materialize_coco_spec_as_yolo(
-                    config_path=spec_path,
-                    output_dir=destination,
-                    expected_task=expected_task_arg,
-                )
-                result = {
-                    "spec_path": str(spec_path.resolve()),
-                    "data_yaml": str(Path(data_yaml).resolve()),
-                    "output_dir": str(Path(destination).resolve()),
-                }
             else:
                 raise ValueError(f"Unsupported mode: {mode!r}")
             return json.dumps(
@@ -1188,6 +1163,134 @@ class AnnolidDatasetPrepareTool(FunctionTool):
                 },
                 ensure_ascii=False,
             )
+
+    def _execute_coco_to_yolo(
+        self,
+        *,
+        root: Path,
+        output_dir: str,
+        val_size: float | None,
+        seed: int | None,
+        task: str,
+        overwrite: bool,
+        enforced_read_roots: Sequence[Path] | None,
+    ) -> dict[str, str]:
+        from annolid.utils.atomic_io import atomic_write_text
+
+        payload = build_coco_spec_from_dataset_path(root)
+        if payload is None:
+            raise ValueError(
+                "Could not infer a COCO dataset layout from dataset_folder."
+            )
+        if enforced_read_roots:
+            _validate_coco_payload_in_roots(
+                payload,
+                spec_dir=root,
+                allowed_read_roots=enforced_read_roots,
+            )
+        if val_size is not None and float(val_size) >= 0.0:
+            payload["val_split"] = float(val_size)
+        if seed is not None:
+            payload["val_seed"] = int(seed)
+        destination = (
+            _resolve_write_path(output_dir, allowed_dir=self._allowed_dir)
+            if str(output_dir or "").strip()
+            else _resolve_write_path(
+                str(root / "YOLO_dataset"), allowed_dir=self._allowed_dir
+            )
+        )
+        dest_resolved = destination.resolve()
+        root_resolved = root.resolve()
+        if dest_resolved == root_resolved or dest_resolved in root_resolved.parents:
+            raise ValueError(
+                f"Refusing to materialize YOLO dataset into source COCO root or ancestor: {dest_resolved}"
+            )
+        if dest_resolved.exists() and not overwrite and any(dest_resolved.iterdir()):
+            raise FileExistsError(
+                f"Output directory already exists and is non-empty (overwrite=False): {dest_resolved}"
+            )
+        root_is_writable = self._allowed_dir is None or _is_within_root(
+            root_resolved, self._allowed_dir
+        )
+        if root_is_writable:
+            spec_path = _resolve_write_path(
+                str(root_resolved / "coco_spec.yaml"),
+                allowed_dir=self._allowed_dir,
+            )
+        else:
+            spec_path = _resolve_write_path(
+                str(dest_resolved.parent / f"{dest_resolved.name}_coco_spec.yaml"),
+                allowed_dir=self._allowed_dir,
+            )
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        effective_spec_path = spec_path
+        if overwrite or not spec_path.exists():
+            atomic_write_text(
+                spec_path,
+                yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
+        else:
+            try:
+                existing_spec = _read_yaml_dict(spec_path)
+            except Exception:
+                existing_spec = {}
+            merged_spec = dict(existing_spec) if existing_spec else dict(payload)
+            changed = False
+            if (
+                "val_split" in payload
+                and merged_spec.get("val_split") != payload["val_split"]
+            ):
+                merged_spec["val_split"] = payload["val_split"]
+                changed = True
+            if (
+                "val_seed" in payload
+                and merged_spec.get("val_seed") != payload["val_seed"]
+            ):
+                merged_spec["val_seed"] = payload["val_seed"]
+                changed = True
+            if changed:
+                effective_spec_path = _resolve_write_path(
+                    str(dest_resolved.parent / f"{dest_resolved.name}_coco_spec.yaml"),
+                    allowed_dir=self._allowed_dir,
+                )
+                effective_spec_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(
+                    effective_spec_path,
+                    yaml.safe_dump(merged_spec, sort_keys=False, allow_unicode=True),
+                    encoding="utf-8",
+                )
+        if enforced_read_roots:
+            from .annolid_run import AnnolidRunTool
+
+            AnnolidRunTool(
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )._validate_argv_paths(
+                ["train", "yolo", "--data", str(effective_spec_path)],
+                working_dir=root_resolved,
+                allow_mutation=False,
+            )
+        req_task = str(task or "auto").strip().lower()
+        expected_task_arg = (
+            None
+            if req_task in {"", "auto"}
+            else (
+                "seg"
+                if req_task in {"seg", "segment", "segmentation"}
+                else ("detect" if req_task in {"detect", "detection"} else req_task)
+            )
+        )
+        data_yaml = materialize_coco_spec_as_yolo(
+            config_path=effective_spec_path,
+            output_dir=destination,
+            expected_task=expected_task_arg,
+        )
+        return {
+            "spec_path": str(effective_spec_path.resolve()),
+            "data_yaml": str(Path(data_yaml).resolve()),
+            "output_dir": str(Path(destination).resolve()),
+        }
 
 
 __all__ = [

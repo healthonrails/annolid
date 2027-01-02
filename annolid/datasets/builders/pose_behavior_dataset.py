@@ -36,6 +36,8 @@ def build_pose_behavior_dataset(
     val_size: float = 0.1,
     test_size: float = 0.1,
     include_visibility: bool = False,
+    seed: int = 0,
+    group_by_source: bool = False,
 ) -> Dict[str, object]:
     """Create a YOLO dataset from LabelMe annotations with schema integration."""
     source_dir = Path(source_dir).expanduser().resolve()
@@ -75,9 +77,22 @@ def build_pose_behavior_dataset(
                 converter.pose_schema.normalize_prefixed_keypoints()
                 if converter.pose_schema.keypoints:
                     merged = list(converter.pose_schema.keypoints)
+                    sep = str(converter.pose_schema.instance_separator or "_")
+                    prefixes = [
+                        f"{inst}{sep}"
+                        for inst in (converter.pose_schema.instances or [])
+                        if inst
+                    ]
                     for kp in converter.keypoint_labels_order:
-                        if kp not in merged:
-                            merged.append(kp)
+                        base_kp = kp
+                        for pref in prefixes:
+                            if base_kp.startswith(pref):
+                                stripped = base_kp[len(pref) :].strip()
+                                if stripped:
+                                    base_kp = stripped
+                                break
+                        if base_kp not in merged:
+                            merged.append(base_kp)
                     converter.keypoint_labels_order = merged
                     dims = 3 if converter.include_visibility else 2
                     converter.kpt_shape = [len(merged), dims]
@@ -98,7 +113,12 @@ def build_pose_behavior_dataset(
         val_size,
         test_size,
     )
-    converter.convert(val_size=val_size, test_size=test_size)
+    converter.convert(
+        val_size=val_size,
+        test_size=test_size,
+        seed=int(seed),
+        group_by_source=bool(group_by_source),
+    )
 
     dataset_root = (
         target_output_dir
@@ -162,7 +182,13 @@ def _load_class_map(class_map_path: Path) -> Dict[str, int]:
         }
     if isinstance(payload, dict):
         names_obj = payload.get("names")
-        if isinstance(names_obj, (dict, list)) and len(payload) <= 3:
+        if isinstance(names_obj, (dict, list)) and (
+            len(payload) <= 3
+            or bool(
+                set(payload.keys())
+                & {"path", "train", "val", "test", "nc", "kpt_shape"}
+            )
+        ):
             payload = names_obj
             if isinstance(payload, list):
                 return {
@@ -216,14 +242,17 @@ def _summarize_dataset(
             if subj_file.exists():
                 try:
                     data = json.loads(subj_file.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
+                except (OSError, json.JSONDecodeError):
                     logger.warning("Failed to parse subject metadata: %s", subj_file)
                 else:
-                    subject_counts.update(
-                        entry["subject_id"]
-                        for entry in data.get("subjects", [])
-                        if entry.get("subject_id")
-                    )
+                    if isinstance(data, dict):
+                        subjects_list = data.get("subjects", [])
+                        if isinstance(subjects_list, list):
+                            subject_counts.update(
+                                entry["subject_id"]
+                                for entry in subjects_list
+                                if isinstance(entry, dict) and entry.get("subject_id")
+                            )
 
     summary["splits"] = split_counts
     summary["class_counts"] = {
@@ -234,10 +263,13 @@ def _summarize_dataset(
         subject_name_map = {subj.id: subj.name or subj.id for subj in schema.subjects}
     else:
         subject_name_map = defaultdict(lambda: None)  # type: ignore
-    summary["subject_counts"] = {
-        subject_name_map.get(subject_id, subject_id): count
-        for subject_id, count in sorted(subject_counts.items())
-    }
+    merged_subject_counts: Dict[str, int] = {}
+    for subject_id, count in sorted(subject_counts.items()):
+        display_name = subject_name_map.get(subject_id) or subject_id
+        merged_subject_counts[display_name] = merged_subject_counts.get(
+            display_name, 0
+        ) + int(count)
+    summary["subject_counts"] = merged_subject_counts
     return summary
 
 

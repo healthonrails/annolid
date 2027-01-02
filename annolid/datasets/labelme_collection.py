@@ -10,14 +10,21 @@ import argparse
 import json
 import re
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import yaml
+from annolid.datasets._utils import (
+    balanced_group_split_keys,
+    is_path_within_roots,
+    normalize_allowed_roots,
+    validate_relative_path,
+)
+from annolid.domain.datasets import CollectedPair
 from annolid.utils.annotation_store import (
     AnnotationStore,
     AnnotationStoreError,
+    iter_annotation_stores_in_dir,
     iter_dual_source_frame_paths,
     load_labelme_json,
 )
@@ -94,8 +101,12 @@ def resolve_label_index_path(
     candidate = Path(index_file).expanduser()
     if candidate.is_absolute():
         return candidate.resolve()
-    logs_root = default_annolid_logs_root(dataset_root)
+    logs_root = default_annolid_logs_root(dataset_root).resolve()
     parts = [p for p in candidate.parts if p not in (".", "")]
+    if any(p == ".." for p in parts):
+        raise ValueError(
+            f"Unsafe relative index_file path (path traversal not allowed): {index_file!r}"
+        )
     if not parts:
         return (logs_root / DEFAULT_LABEL_INDEX_NAME).resolve()
     if parts[0] in {ANNOLID_LOGS_DIRNAME, APP_LOGS_DIRNAME}:
@@ -133,14 +144,6 @@ def normalize_labelme_sources(
     return existing, missing
 
 
-@dataclass(frozen=True)
-class CollectedPair:
-    source_json: Path
-    source_image: Path
-    dest_json: Path
-    dest_image: Path
-
-
 def _find_sidecar_image(json_path: Path) -> Optional[Path]:
     base = json_path.with_suffix("")
     for ext in IMAGE_EXTENSIONS:
@@ -163,14 +166,32 @@ def _load_labelme_payload(json_path: Path) -> Optional[Dict[str, object]]:
     return None
 
 
+def _is_valid_image_candidate(
+    candidate: Path,
+    *,
+    allowed_roots: Tuple[Path, ...] = (),
+) -> bool:
+    if candidate.suffix.lower() not in IMAGE_EXTENSIONS:
+        return False
+    if not candidate.is_file():
+        return False
+    if allowed_roots and not is_path_within_roots(candidate, allowed_roots):
+        return False
+    return True
+
+
 def resolve_image_path(
     json_path: Path,
     *,
     payload: Optional[Dict[str, object]] = None,
+    allowed_roots: Optional[Sequence[Path | str]] = None,
 ) -> Optional[Path]:
     """Resolve the image corresponding to a LabelMe JSON file."""
+    norm_roots = normalize_allowed_roots(allowed_roots)
     sidecar = _find_sidecar_image(json_path)
-    if sidecar is not None:
+    if sidecar is not None and (
+        not norm_roots or is_path_within_roots(sidecar, norm_roots)
+    ):
         return sidecar
 
     resolved_payload = (
@@ -183,29 +204,41 @@ def resolve_image_path(
     if not image_path:
         return None
 
-    normalized_image_path = str(image_path).replace("\\", "/")
-    candidate = Path(normalized_image_path)
-    if not candidate.is_absolute():
-        candidate = json_path.parent / candidate
-    if candidate.exists():
-        return candidate
+    normalized_image_path = str(image_path).strip().replace("\\", "/")
+    if not normalized_image_path:
+        return None
+
+    # Avoid treating Windows drive-letter paths (e.g. C:/foo/bar.png) as relative on POSIX.
+    has_windows_drive = (
+        len(normalized_image_path) >= 2 and normalized_image_path[1] == ":"
+    )
+    if not has_windows_drive:
+        candidate = Path(normalized_image_path)
+        if not candidate.is_absolute():
+            candidate = json_path.parent / candidate
+        if _is_valid_image_candidate(candidate, allowed_roots=norm_roots):
+            return candidate
 
     # Fallback to basename next to json_path (e.g. Windows paths copied to POSIX).
     image_basename = Path(normalized_image_path).name
-    if image_basename:
+    if image_basename and image_basename not in {".", ".."}:
         local_candidate = json_path.parent / image_basename
-        if local_candidate.exists():
+        if _is_valid_image_candidate(local_candidate, allowed_roots=norm_roots):
             return local_candidate
 
     # As a final fallback, look for common extensions with the same stem.
-    base = json_path.parent / Path(normalized_image_path).stem
-    for ext in IMAGE_EXTENSIONS:
-        alt = base.with_suffix(ext)
-        if alt.exists():
-            return alt
-        upper_alt = base.with_suffix(ext.upper())
-        if upper_alt != alt and upper_alt.exists():
-            return upper_alt
+    stem = Path(normalized_image_path).stem
+    if stem and stem not in {".", ".."}:
+        base = json_path.parent / stem
+        for ext in IMAGE_EXTENSIONS:
+            alt = base.with_suffix(ext)
+            if _is_valid_image_candidate(alt, allowed_roots=norm_roots):
+                return alt
+            upper_alt = base.with_suffix(ext.upper())
+            if upper_alt != alt and _is_valid_image_candidate(
+                upper_alt, allowed_roots=norm_roots
+            ):
+                return upper_alt
     return None
 
 
@@ -247,16 +280,22 @@ def build_label_index_record(
             else _load_labelme_payload(json_path_obj)
         )
         if isinstance(payload_data, dict):
+            from annolid.annotation.negative_frames import is_negative_frame_payload
+
             shapes = payload_data.get("shapes", [])
             if isinstance(shapes, list):
+                label_counts: Dict[str, int] = {}
+                for s in shapes:
+                    if isinstance(s, dict):
+                        lbl = str(s.get("label") or "").strip()
+                        if lbl:
+                            label_counts[lbl] = label_counts.get(lbl, 0) + 1
                 record["shapes_count"] = len(shapes)
-                record["labels"] = sorted(
-                    {
-                        str(s.get("label"))
-                        for s in shapes
-                        if isinstance(s, dict) and s.get("label")
-                    }
-                )
+                record["labels"] = sorted(label_counts.keys())
+                if label_counts:
+                    record["label_counts"] = label_counts
+            if is_negative_frame_payload(payload_data):
+                record["negative_frame"] = True
             for key in ("imageHeight", "imageWidth", "imagePath"):
                 if key in payload_data:
                     record[key] = payload_data.get(key)
@@ -269,6 +308,13 @@ def build_label_index_record(
                 ).store_path
                 if candidate_store.exists():
                     stat_target = candidate_store
+                elif json_path_obj.parent.is_dir():
+                    for extra_store in iter_annotation_stores_in_dir(
+                        json_path_obj.parent
+                    ):
+                        if extra_store.exists():
+                            stat_target = extra_store
+                            break
             except (AnnotationStoreError, OSError, ValueError):
                 logger.debug(
                     "Failed resolving annotation store stat target for %s",
@@ -398,6 +444,7 @@ def collect_labelme_pair(
     overwrite: bool = True,
     include_empty: bool = False,
     manifest_name: str = "manifest.jsonl",
+    payload: Optional[Dict[str, object]] = None,
 ) -> Optional[CollectedPair]:
     """Collect one JSON+image pair into the dataset root.
 
@@ -410,39 +457,54 @@ def collect_labelme_pair(
         overwrite: Replace existing collected files when True.
         include_empty: Collect JSON files with empty "shapes" when True.
         manifest_name: Append collection events to this jsonl file in dataset_root.
+        payload: Optional pre-loaded LabelMe dict to avoid redundant disk reads.
     """
     json_path = Path(json_path)
     json_on_disk = json_path.exists()
     is_stub_json = False
-    if json_on_disk:
+    raw_disk: Optional[Dict[str, object]] = None
+    if json_on_disk and payload is None:
         try:
-            raw_disk = json.loads(json_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(raw_disk, dict)
-                and "annotation_store" in raw_disk
-                and "shapes" not in raw_disk
-            ):
-                is_stub_json = True
+            parsed_disk = json.loads(json_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_disk, dict):
+                raw_disk = parsed_disk
+                if "annotation_store" in parsed_disk and "shapes" not in parsed_disk:
+                    is_stub_json = True
         except (OSError, ValueError, TypeError):
             is_stub_json = False
 
     needs_materialize = (not json_on_disk) or is_stub_json
-    payload = _load_labelme_payload(json_path) if needs_materialize else None
-    if needs_materialize and payload is None:
+    resolved_payload: Optional[Dict[str, object]]
+    if isinstance(payload, dict):
+        resolved_payload = payload
+    elif needs_materialize:
+        resolved_payload = _load_labelme_payload(json_path)
+    else:
+        resolved_payload = raw_disk
+    if needs_materialize and resolved_payload is None:
         return None
 
-    if not include_empty and not is_labeled_labelme_json(json_path, payload=payload):
+    if not include_empty and not is_labeled_labelme_json(
+        json_path, payload=resolved_payload
+    ):
         return None
 
     resolved_image = (
         Path(image_path)
         if image_path
-        else resolve_image_path(json_path, payload=payload)
+        else resolve_image_path(json_path, payload=resolved_payload)
     )
     if resolved_image is None or not resolved_image.exists():
         return None
 
     dataset_root = Path(dataset_root).expanduser().resolve()
+    manifest_rel = validate_relative_path(manifest_name, label="manifest_name")
+    manifest_path = (dataset_root / manifest_rel).resolve()
+    if manifest_path != dataset_root and dataset_root not in manifest_path.parents:
+        raise ValueError(
+            f"Unsafe manifest_name escaping dataset_root: {manifest_name!r}"
+        )
+
     if group is None:
         group_name = json_path.parent.name or "labels"
     else:
@@ -463,16 +525,22 @@ def collect_labelme_pair(
     dest_json = dest_dir / json_path.name
     dest_image = dest_dir / resolved_image.name
 
-    if json_on_disk and not is_stub_json:
+    needs_imagepath_rewrite = (
+        isinstance(resolved_payload, dict)
+        and str(resolved_payload.get("imagePath") or "").strip() != dest_image.name
+    )
+    if json_on_disk and not is_stub_json and not needs_imagepath_rewrite:
         _install_file(json_path, dest_json, mode=mode, overwrite=overwrite)
     elif overwrite or not dest_json.exists():
         _ensure_dir(dest_json.parent)
-        materialized = dict(payload or {})
+        materialized = dict(
+            resolved_payload
+            if isinstance(resolved_payload, dict)
+            else (_load_labelme_payload(json_path) or {})
+        )
         materialized["imagePath"] = dest_image.name
         atomic_write_json(dest_json, materialized, indent=2)
     _install_file(resolved_image, dest_image, mode=mode, overwrite=overwrite)
-
-    manifest_path = dataset_root / manifest_name
     try:
         json_stat_source = (
             dest_json
@@ -616,6 +684,24 @@ def infer_split_pairs_from_sources(
 
     # Prefer the most specific source root first.
     roots.sort(key=lambda p: len(p.parts), reverse=True)
+    # Recognize explicit multi-root split directories (e.g. sources=[data/train, data/val])
+    # only when >=2 distinct exact split names are passed as roots so a single folder
+    # named "test_project" is never misclassified as a test split.
+    exact_split_tokens = {
+        "train": "train",
+        "training": "train",
+        "val": "val",
+        "valid": "val",
+        "validation": "val",
+        "test": "test",
+    }
+    root_exact_splits = {
+        root: exact_split_tokens[root.name.strip().lower()]
+        for root in roots
+        if root.name.strip().lower() in exact_split_tokens
+    }
+    allow_root_name_fallback = len(set(root_exact_splits.values())) >= 2
+
     splits: Dict[str, List[Tuple[Path, Path]]] = {"train": [], "val": [], "test": []}
     unmatched: List[Tuple[Path, Path]] = []
 
@@ -633,6 +719,8 @@ def infer_split_pairs_from_sources(
             except ValueError:
                 continue
             split_name = _infer_split_from_relative_path(rel)
+            if split_name is None and allow_root_name_fallback:
+                split_name = root_exact_splits.get(root)
             if split_name:
                 break
 
@@ -705,26 +793,22 @@ def split_labelme_pairs(
         )
         groups.setdefault(key, []).append((json_path, image_path))
 
-    keys = list(groups.keys())
-    rng.shuffle(keys)
-    target_val = max(0, int(round(val_size * total)))
-    target_test = max(0, int(round(test_size * total)))
+    train_keys, val_keys, test_keys = balanced_group_split_keys(
+        {k: len(v) for k, v in groups.items()},
+        val_size=val_size,
+        test_size=test_size,
+        seed=int(seed),
+    )
 
     train: List[Tuple[Path, Path]] = []
     val: List[Tuple[Path, Path]] = []
     test: List[Tuple[Path, Path]] = []
-    # Guarantee train receives at least one group first so 1-2 group datasets
-    # never produce an empty train split.
-    if keys:
-        train.extend(groups[keys[0]])
-    for key in keys[1:]:
-        bucket = groups[key]
-        if len(val) < target_val:
-            val.extend(bucket)
-        elif len(test) < target_test:
-            test.extend(bucket)
-        else:
-            train.extend(bucket)
+    for key in train_keys:
+        train.extend(groups[key])
+    for key in val_keys:
+        val.extend(groups[key])
+    for key in test_keys:
+        test.extend(groups[key])
 
     return {"train": train, "val": val, "test": test}
 
@@ -811,7 +895,10 @@ def generate_labelme_spec_and_splits(
 ) -> Dict[str, object]:
     dataset_root = Path(dataset_root).expanduser().resolve()
     split_dir_name = str(split_dir or DEFAULT_LABEL_INDEX_DIRNAME)
-    split_dir_path = dataset_root / split_dir_name
+    split_dir_rel = validate_relative_path(split_dir_name, label="split_dir")
+    split_dir_path = (dataset_root / split_dir_rel).resolve()
+    if split_dir_path != dataset_root and dataset_root not in split_dir_path.parents:
+        raise ValueError(f"Unsafe split_dir escaping dataset_root: {split_dir_name!r}")
     split_dir_path.mkdir(parents=True, exist_ok=True)
 
     if split_sources:
@@ -852,11 +939,16 @@ def generate_labelme_spec_and_splits(
                 group_regex=(str(group_regex) if group_regex else None),
             )
 
-    train_index = split_dir_path / "labelme_train.jsonl"
-    val_index = split_dir_path / "labelme_val.jsonl"
-    test_index = split_dir_path / "labelme_test.jsonl"
+    train_index: Optional[Path] = split_dir_path / "labelme_train.jsonl"
+    val_index: Optional[Path] = split_dir_path / "labelme_val.jsonl"
+    test_index: Optional[Path] = split_dir_path / "labelme_test.jsonl"
 
-    write_labelme_index(splits.get("train", []), index_file=train_index, source=source)
+    if splits.get("train"):
+        write_labelme_index(
+            splits.get("train", []), index_file=train_index, source=source
+        )
+    else:
+        train_index = None
     if splits.get("val"):
         write_labelme_index(splits.get("val", []), index_file=val_index, source=source)
     else:
@@ -905,7 +997,7 @@ def generate_labelme_spec_and_splits(
             "val": len(splits.get("val", [])),
             "test": len(splits.get("test", [])),
         },
-        "train_index": str(train_index),
+        "train_index": str(train_index) if train_index else None,
         "val_index": str(val_index) if val_index else None,
         "test_index": str(test_index) if test_index else None,
         "keypoint_names": names_list,
@@ -973,7 +1065,13 @@ def collect_labelme_dataset(
 
     for src in sources:
         for json_path in iter_labelme_json_files(Path(src), recursive=recursive):
-            image_path = resolve_image_path(json_path)
+            sidecar = _find_sidecar_image(json_path)
+            payload = _load_labelme_payload(json_path)
+            image_path = (
+                sidecar
+                if sidecar is not None
+                else resolve_image_path(json_path, payload=payload)
+            )
             if image_path is None:
                 missing_image += 1
                 continue
@@ -986,6 +1084,7 @@ def collect_labelme_dataset(
                 mode=mode,
                 overwrite=overwrite,
                 include_empty=include_empty,
+                payload=payload,
             )
             if pair is None:
                 skipped += 1

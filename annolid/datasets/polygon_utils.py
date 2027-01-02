@@ -7,12 +7,14 @@ from typing import Dict, Iterable, List, Optional, Sequence, Union
 
 import numpy as np
 
+from annolid.annotation.negative_frames import strip_system_frame_flags
 from annolid.utils.annotation_store import (
     AnnotationStore,
     AnnotationStoreError,
     load_labelme_json,
 )
 from annolid.utils.logger import logger
+from annolid.utils.zone_shapes import is_zone_shape_payload
 
 Point = Sequence[float]
 Polygon = Sequence[Point]
@@ -65,7 +67,7 @@ def resample_polygon(
     if num_points <= 0:
         return []
     if not points:
-        return [[fill_value, fill_value]] * num_points
+        return [[fill_value, fill_value] for _ in range(num_points)]
 
     pts = np.asarray(points, dtype=float)
     if len(pts) == 1:
@@ -137,9 +139,16 @@ def normalize_polygon(points: Polygon) -> List[List[float]]:
     return (pts - centroid).tolist()
 
 
-def behavior_label(flags: Dict[str, object], *, context: str = "") -> Optional[str]:
-    """Return the first truthy flag as the behavior label, logging when missing or ambiguous."""
-    true_flags = [key for key, value in flags.items() if bool(value)]
+def behavior_label(
+    flags: Optional[Dict[str, object]], *, context: str = ""
+) -> Optional[str]:
+    """Return the first truthy behavior flag, excluding system flags like ``negative_frame``."""
+    if not isinstance(flags, dict):
+        if context:
+            logger.warning("No behavior flag found for %s", context)
+        return None
+    behavior_flags = strip_system_frame_flags(flags)
+    true_flags = [key for key, value in behavior_flags.items() if bool(value)]
     if not true_flags:
         if context:
             logger.warning("No behavior flag found for %s", context)
@@ -160,10 +169,12 @@ def list_polygons(
     max_polygons: Optional[int] = None,
     context: str = "",
 ) -> List[List[List[float]]]:
-    """Return polygons in the order they appear, optionally limited."""
+    """Return non-zone polygons in the order they appear, optionally limited."""
     polygons: List[List[List[float]]] = []
     for shape in shapes:
-        if shape.get("shape_type") != "polygon":
+        if not isinstance(shape, dict):
+            continue
+        if shape.get("shape_type") != "polygon" or is_zone_shape_payload(shape):
             continue
         polygons.append(shape.get("points") or [])
         if max_polygons and len(polygons) >= max_polygons:
@@ -183,7 +194,9 @@ def polygons_by_label(
     """Return a mapping of label -> polygon points, defaulting to empty lists when missing."""
     found: Dict[str, Optional[List[List[float]]]] = {label: None for label in labels}
     for shape in shapes:
-        if shape.get("shape_type") != "polygon":
+        if not isinstance(shape, dict):
+            continue
+        if shape.get("shape_type") != "polygon" or is_zone_shape_payload(shape):
             continue
         label = shape.get("label")
         if label not in found:

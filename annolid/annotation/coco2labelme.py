@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import re
-import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -19,7 +18,8 @@ logger = logging.getLogger(__name__)
 
 def _ensure_float(value: object, default: float = 0.0) -> float:
     try:
-        return float(value)
+        val = float(value)
+        return val if math.isfinite(val) else float(default)
     except Exception:
         return float(default)
 
@@ -27,11 +27,11 @@ def _ensure_float(value: object, default: float = 0.0) -> float:
 def _bbox_to_rect_points(bbox_xywh: Sequence[object]) -> Optional[List[List[float]]]:
     if len(bbox_xywh) < 4:
         return None
-    x = _ensure_float(bbox_xywh[0])
-    y = _ensure_float(bbox_xywh[1])
-    w = _ensure_float(bbox_xywh[2])
-    h = _ensure_float(bbox_xywh[3])
-    if w <= 0 or h <= 0:
+    x = _ensure_float(bbox_xywh[0], default=float("nan"))
+    y = _ensure_float(bbox_xywh[1], default=float("nan"))
+    w = _ensure_float(bbox_xywh[2], default=float("nan"))
+    h = _ensure_float(bbox_xywh[3], default=float("nan"))
+    if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0.0 or h <= 0.0:
         return None
     return [[x, y], [x + w, y + h]]
 
@@ -89,9 +89,15 @@ def _segmentation_polygons(segmentation: object) -> List[List[List[float]]]:
         if not isinstance(poly, list) or len(poly) < 6:
             continue
         pts: List[List[float]] = []
+        valid_poly = True
         for i in range(0, len(poly) - 1, 2):
-            pts.append([_ensure_float(poly[i]), _ensure_float(poly[i + 1])])
-        if len(pts) >= 3:
+            px = _ensure_float(poly[i], default=float("nan"))
+            py = _ensure_float(poly[i + 1], default=float("nan"))
+            if not (math.isfinite(px) and math.isfinite(py)):
+                valid_poly = False
+                break
+            pts.append([px, py])
+        if valid_poly and len(pts) >= 3:
             out.append(pts)
     return out
 
@@ -110,7 +116,7 @@ def _keypoint_shapes(
         x = _ensure_float(keypoints[idx * 3 + 0], default=float("nan"))
         y = _ensure_float(keypoints[idx * 3 + 1], default=float("nan"))
         v = _ensure_float(keypoints[idx * 3 + 2], default=0.0)
-        if v <= 0 or not (math.isfinite(x) and math.isfinite(y)):
+        if not (math.isfinite(v) and v > 0 and math.isfinite(x) and math.isfinite(y)):
             continue
         vis_code = 1 if int(round(v)) == 1 else 2
         label = (
@@ -229,6 +235,9 @@ def _image_target_relative(
     file_name: str, *, image_id: int, source_prefix: Optional[str] = None
 ) -> Path:
     raw = str(file_name or "").replace("\\", "/")
+    # Strip Windows drive-letter prefix (e.g. "C:/foo/bar.png") on POSIX too.
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        raw = raw[2:]
     rel = Path(raw)
     # Keep relative structure when provided by COCO, but strip absolute roots
     # and any parent traversal ('..') segments so writes stay under output_dir.
@@ -245,23 +254,13 @@ def _image_target_relative(
     return rel.with_name(f"{rel.stem}__{int(image_id)}{rel.suffix}")
 
 
-def _install_file(src: Path, dst: Path, *, mode: str = "hardlink") -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        return
-    if mode == "copy":
-        shutil.copy2(src, dst)
-        return
-    if mode == "symlink":
-        dst.symlink_to(src)
-        return
-    if mode == "hardlink":
-        try:
-            dst.hardlink_to(src)
-        except OSError:
-            shutil.copy2(src, dst)
-        return
-    raise ValueError(f"Unsupported link mode: {mode!r}")
+def _install_file(src: Path, dst: Path, *, mode: str = "hardlink") -> bool:
+    """Install *src* at *dst* without overwriting; return True if newly installed."""
+    from annolid.utils.atomic_io import install_file
+
+    existed = dst.exists() or dst.is_symlink()
+    install_file(src, dst, mode=mode, overwrite=False)
+    return not existed
 
 
 def _load_coco_components(
@@ -331,39 +330,59 @@ def _build_shapes_for_image(
             if isinstance(category.get("keypoints"), list)
             else None
         )
-        group_id = (
-            int(_ensure_float(ann.get("id"))) if ann.get("id") is not None else None
-        )
+        raw_ann_id = ann.get("id")
+        group_id: Optional[int] = None
+        if raw_ann_id is not None and not isinstance(raw_ann_id, bool):
+            try:
+                parsed_gid = int(raw_ann_id)
+                group_id = parsed_gid
+            except (TypeError, ValueError):
+                group_id = None
+
+        extra_meta: Dict[str, object] = {}
+        if ann.get("is_body_part"):
+            extra_meta["is_body_part"] = True
+            if ann.get("parent_instance"):
+                extra_meta["parent_instance"] = str(ann["parent_instance"])
+        raw_score = ann.get("score")
+        if (
+            isinstance(raw_score, (int, float))
+            and not isinstance(raw_score, bool)
+            and math.isfinite(float(raw_score))
+        ):
+            extra_meta["score"] = float(raw_score)
 
         segmentation = ann.get("segmentation")
         polygons = _segmentation_polygons(segmentation)
         emitted_polygons = bool(include_polygons and polygons)
         if emitted_polygons:
             for poly in polygons:
-                shapes.append(
-                    {
-                        "label": category_name,
-                        "points": poly,
-                        "group_id": group_id,
-                        "shape_type": "polygon",
-                        "flags": {},
-                    }
-                )
+                shape_dict: Dict[str, object] = {
+                    "label": category_name,
+                    "points": poly,
+                    "group_id": group_id,
+                    "shape_type": "polygon",
+                    "flags": {},
+                }
+                if extra_meta:
+                    shape_dict.update(extra_meta)
+                shapes.append(shape_dict)
 
         if include_bbox_when_missing and not emitted_polygons:
             bbox = ann.get("bbox")
             if isinstance(bbox, list):
                 rect = _bbox_to_rect_points(bbox)
                 if rect is not None:
-                    shapes.append(
-                        {
-                            "label": category_name,
-                            "points": rect,
-                            "group_id": group_id,
-                            "shape_type": "rectangle",
-                            "flags": {},
-                        }
-                    )
+                    shape_dict = {
+                        "label": category_name,
+                        "points": rect,
+                        "group_id": group_id,
+                        "shape_type": "rectangle",
+                        "flags": {},
+                    }
+                    if extra_meta:
+                        shape_dict.update(extra_meta)
+                    shapes.append(shape_dict)
 
         if include_keypoints:
             shapes.extend(
@@ -479,8 +498,8 @@ def _convert_coco_json(
                 raise ValueError(
                     f"Refusing to write image outside output_dir: {target_image}"
                 )
-            _install_file(resolved_image, target_image, mode=link_mode)
-            copied_images += 1
+            if _install_file(resolved_image, target_image, mode=link_mode):
+                copied_images += 1
         else:
             target_image = resolved_image
 
@@ -488,6 +507,11 @@ def _convert_coco_json(
         image_height = int(_ensure_float(image.get("height"), default=0))
         if image_width <= 0 or image_height <= 0:
             try:
+                from annolid.datasets._utils import probe_image_size
+
+                image_width, image_height = probe_image_size(target_image)
+            except Exception:
+                image_width, image_height = 0, 0
                 from PIL import Image as PILImage
 
                 with PILImage.open(target_image) as pil:
@@ -652,6 +676,24 @@ class COCO2Labeme:
             logger.info("Finished %s.", jf)
 
 
+def _is_valid_coco_json_candidate(path: Path) -> bool:
+    if path.name.lower().startswith("pose_schema") or path.name.lower() in {
+        "project.annolid.json",
+        "dataset_summary.json",
+        "split_manifest.json",
+    }:
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("images"), list)
+        and isinstance(payload.get("annotations"), list)
+    )
+
+
 def convert_coco_dir_to_labelme(
     annotations_dir: Path | str,
     *,
@@ -661,13 +703,22 @@ def convert_coco_dir_to_labelme(
     """Convert all COCO JSON files in a directory to LabelMe."""
     annotations_dir = Path(annotations_dir).expanduser().resolve()
     results: List[Dict[str, int]] = []
-    for coco_json in sorted(annotations_dir.glob("*.json")):
+    coco_jsons = [
+        p
+        for p in sorted(annotations_dir.glob("*.json"))
+        if p.is_file() and _is_valid_coco_json_candidate(p)
+    ]
+    for coco_json in coco_jsons:
+        prefix = (
+            _sanitize_source_prefix(coco_json.stem) if len(coco_jsons) > 1 else None
+        )
         results.append(
             convert_coco_json_to_labelme(
                 coco_json,
                 output_dir=output_dir,
                 images_dir=images_dir,
                 save_json_with_image=False,
+                source_prefix=prefix,
             )
         )
     return results
@@ -691,7 +742,11 @@ def convert_coco_annotations_dir_to_labelme_dataset(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     globber = annotations_dir.rglob if recursive else annotations_dir.glob
-    coco_jsons = sorted(p for p in globber("*.json") if p.is_file())
+    coco_jsons = [
+        p
+        for p in sorted(globber("*.json"))
+        if p.is_file() and _is_valid_coco_json_candidate(p)
+    ]
 
     totals = {
         "json_files_total": len(coco_jsons),

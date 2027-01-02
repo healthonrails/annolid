@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Optional
@@ -35,6 +36,10 @@ def convert_coco_to_dlc(
     fmt = str(output_format or "").strip().lower()
     if not fmt:
         fmt = "json" if dst.suffix.lower() == ".json" else "csv"
+    if fmt not in {"csv", "json"}:
+        raise ValueError(
+            f"Unsupported output_format={output_format!r}. Expected 'csv' or 'json'."
+        )
 
     if fmt == "csv":
         dataset = read_pose_from_coco_json(src)
@@ -48,21 +53,31 @@ def convert_coco_to_dlc(
     # Legacy JSON compatibility path
     with src.open("r", encoding="utf-8") as fh:
         coco_outputs = json.load(fh)
+    if not isinstance(coco_outputs, dict):
+        raise ValueError(f"COCO JSON must contain an object: {src}")
 
     dlc_outputs = []
     for annotation in coco_outputs.get("annotations", []):
+        if not isinstance(annotation, dict):
+            continue
         bbox = annotation.get("bbox")
         if not isinstance(bbox, list) or len(bbox) < 4:
             continue
-        x, y, w, h = bbox[:4]
-        cx = float(x) + float(w) / 2.0
-        cy = float(y) + float(h) / 2.0
+        try:
+            x, y, w, h = [float(v) for v in bbox[:4]]
+            score = float(annotation.get("score", 1.0))
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (x, y, w, h, score)):
+            continue
+        cx = x + w / 2.0
+        cy = y + h / 2.0
         dlc_outputs.append(
             {
                 "frame": annotation.get("image_id"),
                 "x": cx,
                 "y": cy,
-                "likelihood": float(annotation.get("score", 1.0)),
+                "likelihood": score,
                 "label": annotation.get("category_id"),
             }
         )

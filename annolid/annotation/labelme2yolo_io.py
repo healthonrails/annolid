@@ -345,34 +345,49 @@ class Labelme2YoloIOMixin:
                         exc_info=True,
                     )
         img_name = f"{output_stem}{ext}"
-        img_path = os.path.join(image_dir_path, target_dir, img_name)
+        target_root = (Path(image_dir_path) / target_dir).resolve()
+        dst_path = (target_root / img_name).resolve()
+        if dst_path != target_root and target_root not in dst_path.parents:
+            raise ValueError(f"Unsafe YOLO output image path: {dst_path}")
+        img_path = str(dst_path)
 
         if not os.path.exists(img_path):
             image_data = json_data.get("imageData")
             if image_data:
+                from PIL import ImageOps
+                from annolid.utils.atomic_io import atomic_save_pil_image
+
                 img = img_b64_to_arr(image_data)
-                pil_img = PIL.Image.fromarray(img)
+                pil_img = ImageOps.exif_transpose(PIL.Image.fromarray(img))
                 if ext in (".jpg", ".jpeg") and pil_img.mode not in ("RGB", "L"):
                     pil_img = pil_img.convert("RGB")
-                pil_img.save(img_path)
+                atomic_save_pil_image(pil_img, dst_path)
             else:
+                from annolid.datasets.labelme_collection import IMAGE_EXTENSIONS
+                from annolid.utils.atomic_io import install_file
+
                 src_img_path = json_data.get("imagePath") or ""
                 candidates = []
                 if source_image_path:
                     candidates.append(source_image_path)
                 if src_img_path:
+                    norm_src = str(src_img_path).strip().replace("\\", "/")
                     if json_path:
                         candidates.append(
-                            os.path.join(os.path.dirname(json_path), src_img_path)
+                            os.path.join(os.path.dirname(json_path), norm_src)
                         )
-                    candidates.append(src_img_path)
+                    candidates.append(norm_src)
                 chosen = None
                 for candidate in candidates:
-                    if candidate and os.path.exists(candidate):
+                    if (
+                        candidate
+                        and Path(candidate).suffix.lower() in IMAGE_EXTENSIONS
+                        and os.path.isfile(candidate)
+                    ):
                         chosen = candidate
                         break
                 if chosen:
-                    shutil.copy2(chosen, img_path)
+                    install_file(chosen, dst_path, mode="copy", overwrite=False)
         return img_path
 
     def save_data_yaml(self):
@@ -453,7 +468,10 @@ class Labelme2YoloIOMixin:
         base = str(json_name)
         if base.lower().endswith(".json"):
             base = base[:-5]
-        txt_path = Path(label_folder_path) / target_dir / f"{base}.txt"
+        target_root = (Path(label_folder_path) / target_dir).resolve()
+        txt_path = (target_root / f"{base}.txt").resolve()
+        if txt_path != target_root and target_root not in txt_path.parents:
+            raise ValueError(f"Unsafe YOLO label output path: {txt_path}")
         lines = [
             f"{label} {' '.join(str(item) for item in points)}\n"
             for label, points in yolo_objects

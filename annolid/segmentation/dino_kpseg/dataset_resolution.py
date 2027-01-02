@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import shutil
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
 
+from annolid.datasets._utils import make_private_tempdir
 from annolid.datasets.coco import materialize_coco_spec_as_yolo
-from annolid.segmentation.dino_kpseg.data import (
+from annolid.segmentation.dino_kpseg.dataset_specs import (
     _image_to_labelme_path,
     _resolve_split_images,
     load_labelme_pose_spec,
@@ -135,18 +135,12 @@ def resolve_pose_dataset(
     label_format = "yolo"
     if data_format_norm == "coco":
         if coco_staging_dir is None:
-            staging_root = Path(
-                tempfile.mkdtemp(
-                    prefix=str(coco_temp_prefix), dir=tempfile.gettempdir()
-                )
-            )
+            staging_root = make_private_tempdir(prefix=str(coco_temp_prefix))
             staging_dir = staging_root
             auto_created_staging_dir = True
         else:
-            staging_root = Path(coco_staging_dir).resolve()
+            staging_root = Path(coco_staging_dir).expanduser().resolve()
             staging_dir = staging_root
-            if staging_root.exists():
-                shutil.rmtree(staging_root)
         try:
             staged_yolo_yaml = materialize_coco_spec_as_yolo(
                 config_path=source_yaml,

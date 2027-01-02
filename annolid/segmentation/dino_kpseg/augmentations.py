@@ -245,7 +245,11 @@ def _apply_pose_augmentations(
                 m=m,
             )
 
-    if float(cfg.hflip_prob) > 0 and float(rng.random()) < float(cfg.hflip_prob):
+    if (
+        flip_idx is not None
+        and float(cfg.hflip_prob) > 0
+        and float(rng.random()) < float(cfg.hflip_prob)
+    ):
         pil = ImageOps.mirror(pil)
         keypoints_instances = _apply_hflip_to_keypoints(
             keypoints_instances, flip_idx=flip_idx

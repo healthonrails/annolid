@@ -19,7 +19,6 @@ into three synchronized training formats:
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -389,10 +388,21 @@ def extract_hierarchical_body_part_polygons(
             and np.any(tail_mask)
             and np.any(torso_mask)
         ):
-            # Keep tail pixels within `include_proximal_tail_only_px` of torso so tail boxes stay compact
-            inv_torso = (~torso_mask).astype(np.uint8)
-            dist = cv2.distanceTransform(inv_torso, cv2.DIST_L2, 3)
-            tail_mask = tail_mask & (dist <= float(include_proximal_tail_only_px))
+            # Keep tail pixels within `include_proximal_tail_only_px` of torso so tail boxes stay compact.
+            # Crop distanceTransform to the combined tail+torso bbox (+1px margin) for O(bbox) cost.
+            union_ys, union_xs = np.nonzero(tail_mask | torso_mask)
+            h_img, w_img = torso_mask.shape[:2]
+            y0 = max(0, int(union_ys.min()) - 1)
+            y1 = min(h_img, int(union_ys.max()) + 2)
+            x0 = max(0, int(union_xs.min()) - 1)
+            x1 = min(w_img, int(union_xs.max()) + 2)
+            inv_torso_crop = (~torso_mask[y0:y1, x0:x1]).astype(np.uint8)
+            dist_crop = cv2.distanceTransform(inv_torso_crop, cv2.DIST_L2, 3)
+            cropped_tail = tail_mask[y0:y1, x0:x1] & (
+                dist_crop <= float(include_proximal_tail_only_px)
+            )
+            tail_mask = np.zeros_like(tail_mask)
+            tail_mask[y0:y1, x0:x1] = cropped_tail
 
         for pts_xy, bbox, area in mask_to_clean_polygons(
             tail_mask, min_area_px=12.0, approx_epsilon=1.0, max_contours=1, dilate_px=1
@@ -439,18 +449,25 @@ def write_yolo_seg_data_yaml(
     *,
     class_names: Sequence[str] = HIERARCHICAL_SEG_CLASSES,
 ) -> Path:
-    """Write a clean Ultralytics YOLO-Seg ``data.yaml`` file."""
-    root = Path(dataset_root).resolve()
-    lines = [
-        f"path: {root}",
-        "train: images/train",
-        "val: images/val",
-        "names:",
-        *[f"  {idx}: {name}" for idx, name in enumerate(class_names)],
-        "",
-    ]
+    """Write a clean Ultralytics YOLO-Seg ``data.yaml`` file atomically."""
+    import yaml
+
+    from annolid.utils.atomic_io import atomic_write_text
+
+    root = Path(dataset_root).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "path": str(root),
+        "train": "images/train",
+        "val": "images/val",
+        "names": {idx: str(name) for idx, name in enumerate(class_names)},
+    }
     out_path = root / "data.yaml"
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(
+        out_path,
+        yaml.safe_dump(payload, sort_keys=False),
+        encoding="utf-8",
+    )
     return out_path
 
 
@@ -461,7 +478,9 @@ def write_coco_seg_split(
     annotations: Sequence[Mapping[str, Any]],
     class_names: Sequence[str] = HIERARCHICAL_SEG_CLASSES,
 ) -> Path:
-    """Write a standard COCO instance segmentation annotation file."""
+    """Write a standard COCO instance segmentation annotation file atomically."""
+    from annolid.utils.atomic_io import atomic_write_json
+
     out_path = Path(out_json_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -481,17 +500,30 @@ def write_coco_seg_split(
         "images": list(images),
         "annotations": list(annotations),
     }
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(out_path, payload, indent=2, trailing_newline=True)
     return out_path
 
 
 def summarize_body_part_dataset(dataset_root: str | Path) -> BodyPartDatasetStats:
     """Audit a YOLO-Seg + semantic-mask body-part dataset directory."""
+    from annolid.datasets.labelme_collection import IMAGE_EXTENSIONS
+
     root = Path(dataset_root)
     stats = BodyPartDatasetStats()
-    for split in ("train", "val"):
-        imgs = sorted((root / "images" / split).glob("*.jpg")) + sorted(
-            (root / "images" / split).glob("*.png")
+    image_exts = set(IMAGE_EXTENSIONS)
+    splits_to_check = ["train", "val"]
+    if (root / "images" / "test").is_dir() or (root / "labels" / "test").is_dir():
+        splits_to_check.append("test")
+    for split in splits_to_check:
+        img_dir = root / "images" / split
+        imgs = (
+            sorted(
+                p
+                for p in img_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in image_exts
+            )
+            if img_dir.is_dir()
+            else []
         )
         stats.images_by_split[split] = len(imgs)
         sem_dir = root / "semantic_masks" / split
@@ -509,7 +541,10 @@ def summarize_body_part_dataset(dataset_root: str | Path) -> BodyPartDatasetStat
                 toks = line.split()
                 if len(toks) < 7:
                     continue
-                cid = int(toks[0])
+                try:
+                    cid = int(toks[0])
+                except ValueError:
+                    continue
                 cname = (
                     HIERARCHICAL_SEG_CLASSES[cid]
                     if 0 <= cid < len(HIERARCHICAL_SEG_CLASSES)
@@ -598,8 +633,15 @@ def keypoints_and_mask_to_semantic_parts(
     cls_fg = np.full(fg_n, SEMANTIC_PART_NAME_TO_ID["torso"], dtype=np.uint8)
 
     # 1. Tail (class 5): narrow posterior pixels extending behind tail_base
-    edt = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 5)
-    edt_fg = edt[ys, xs].astype(np.float64)
+    # Crop distanceTransform to foreground bbox (+1px zero pad) for O(bbox) cost.
+    y0 = max(0, int(ys.min()))
+    y1 = min(h, int(ys.max()) + 1)
+    x0 = max(0, int(xs.min()))
+    x1 = min(w, int(xs.max()) + 1)
+    fg_crop = np.zeros((y1 - y0 + 2, x1 - x0 + 2), dtype=np.uint8)
+    fg_crop[1:-1, 1:-1] = fg[y0:y1, x0:x1].astype(np.uint8)
+    edt_crop = cv2.distanceTransform(fg_crop, cv2.DIST_L2, 5)[1:-1, 1:-1]
+    edt_fg = edt_crop[ys - y0, xs - x0].astype(np.float64)
     post_proj = (pts - tail_base[None, :]) @ (-u_torso)
     # Exclude hip region if hip landmarks are available
     max_tail_r = float(np.clip(tail_max_edt_ratio * body_len, 4.0, 16.0))

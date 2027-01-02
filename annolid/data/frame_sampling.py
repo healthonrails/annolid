@@ -853,9 +853,9 @@ def select_keyframe_indices(
         raise FileNotFoundError(f"Video file not found: {vpath}")
 
     cap = cv2.VideoCapture(str(vpath))
-    if not cap.isOpened():
-        raise RuntimeError(f"Unable to open video: {vpath}")
     try:
+        if not cap.isOpened():
+            raise RuntimeError(f"Unable to open video: {vpath}")
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     finally:
@@ -866,7 +866,7 @@ def select_keyframe_indices(
     lo = max(0, min(int(start_frame), total_frames - 1))
     hi = (
         total_frames - 1
-        if end_frame is None
+        if end_frame is None or int(end_frame) < 0
         else max(lo, min(int(end_frame), total_frames - 1))
     )
 
@@ -929,20 +929,22 @@ def discover_labeled_frame_indices(
         return set()
 
     from annolid.annotation.negative_frames import is_labeled_frame_payload
+    from annolid.datasets.labelme_collection import is_non_labelme_json
     from annolid.infrastructure import AnnotationStore, load_labelme_json
+    from annolid.utils.annotation_store import iter_annotation_stores_in_dir
 
     labeled: set[int] = set()
+    disk_frame_indices: set[int] = set()
 
-    # 1. Per-frame disk LabelMe JSONs.
-    for json_path in folder.glob("*.json"):
+    # 1. Per-frame disk LabelMe JSONs (disk seeds always take precedence over NDJSON).
+    for json_path in sorted(folder.glob("*.json")):
         name_lower = json_path.name.lower()
-        if name_lower in _IGNORED_JSON_NAMES or name_lower.endswith(
-            "_tracking_stats.json"
-        ):
+        if name_lower in _IGNORED_JSON_NAMES or is_non_labelme_json(json_path):
             continue
         fidx = AnnotationStore.frame_number_from_path(json_path)
         if fidx is None:
             continue
+        disk_frame_indices.add(int(fidx))
         if not require_shapes:
             labeled.add(int(fidx))
             continue
@@ -953,24 +955,24 @@ def discover_labeled_frame_indices(
         except Exception:
             continue
 
-    # 2. NDJSON AnnotationStore (`*_annotations.ndjson`).
-    try:
-        stub = folder / f"{folder.name}_000000000.json"
-        store = AnnotationStore.for_frame_path(stub)
-        if store.store_path.is_file():
-            for fidx in store.iter_frames():
+    # 2. All NDJSON AnnotationStores (`*_annotations.ndjson`) in one single-pass scan per store.
+    for store_path in iter_annotation_stores_in_dir(folder):
+        try:
+            store = AnnotationStore(store_path)
+            for fidx, record in store.iter_records().items():
+                if int(fidx) in disk_frame_indices:
+                    continue
                 if not require_shapes:
                     labeled.add(int(fidx))
                     continue
-                record = store.get_frame(int(fidx))
                 if is_labeled_frame_payload(record, include_negative=include_negative):
                     labeled.add(int(fidx))
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-        logger.debug(
-            "Failed to read NDJSON AnnotationStore in %s",
-            folder,
-            exc_info=True,
-        )
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Failed to read NDJSON AnnotationStore %s",
+                store_path,
+                exc_info=True,
+            )
 
     return labeled
 
@@ -993,17 +995,16 @@ def select_kmeans_frame_indices(
         raise FileNotFoundError(f"Video file not found: {vpath}")
 
     cap = cv2.VideoCapture(str(vpath))
-    if not cap.isOpened():
-        raise RuntimeError(f"Unable to open video: {vpath}")
-
     try:
+        if not cap.isOpened():
+            raise RuntimeError(f"Unable to open video: {vpath}")
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         if total_frames <= 0:
             return []
         lo = max(0, min(int(start_frame), total_frames - 1))
         hi = (
             total_frames - 1
-            if end_frame is None
+            if end_frame is None or int(end_frame) < 0
             else max(lo, min(int(end_frame), total_frames - 1))
         )
         span = hi - lo + 1
@@ -1445,7 +1446,10 @@ def score_pose_outlier_frames(
         for idx in range(1, len(pts)):
             f0, x0, y0 = pts[idx - 1]
             f1, x1, y1 = pts[idx]
-            df = max(1, int(f1) - int(f0))
+            if int(f1) <= int(f0):
+                # Skip duplicate same-frame instances sharing an instance name.
+                continue
+            df = int(f1) - int(f0)
             step = math.hypot(x1 - x0, y1 - y0) / float(df)
             speeds.append((int(f1), float(step)))
         if not speeds:
@@ -1479,12 +1483,14 @@ def score_pose_outlier_frames(
         missing_kps = 0
         reasons: List[str] = []
 
+        expected_kps_set = set(expected_kps) if expected_kps else None
         for inst in frame.instances:
             present = 0
             for kp_name, pt in inst.keypoints.items():
                 if not pt.is_valid or int(pt.visibility) <= 0:
                     continue
-                present += 1
+                if expected_kps_set is None or kp_name in expected_kps_set:
+                    present += 1
                 if pt.score is not None and math.isfinite(float(pt.score)):
                     sc = float(pt.score)
                     if min_conf_seen is None or sc < min_conf_seen:
@@ -1712,9 +1718,11 @@ def extract_pose_outlier_frames(
     frame_to_image: Dict[Tuple[int, int], str] = {}
     frame_to_wh: Dict[Tuple[int, int], Tuple[int, int]] = {}
     cap = cv2.VideoCapture(str(vpath))
-    vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    cap.release()
+    try:
+        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    finally:
+        cap.release()
 
     subset_frames: List[PoseFrame] = []
     for frame in dataset.frames:

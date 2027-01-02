@@ -151,8 +151,8 @@ def parse_args(argv=None):
     arg_builder.add_argument(
         "--labels",
         type=str,
-        default="labels.txt",
-        help="text file with all the class names ",
+        default=None,
+        help="optional text file with all the class names ",
     )
     arg_builder.add_argument(
         "--vis",
@@ -203,9 +203,11 @@ def main():
     if args["coco2yolo"] is not None:
         from annolid.annotation import coco2yolo
 
+        coco_json_path = Path(args["coco2yolo"]).expanduser().resolve()
+        results_dir = args["to"] or str(coco_json_path.parent / "yolo_dataset")
         names = coco2yolo.create_dataset(
-            args["coco2yolo"],
-            results_dir=args["to"],
+            str(coco_json_path),
+            results_dir=results_dir,
             dataset_type=args["dataset_type"],
             is_segmentation=args["seg_or_detect"],
         )
@@ -215,18 +217,27 @@ def main():
     if args["labelme2yolo"] is not None:
         from annolid.annotation import labelme2yolo
 
-        converter = labelme2yolo.Labelme2YOLO(args["labelme2yolo"])
-        converter.convert(val_size=args["val_size"], test_size=args["test_size"])
+        seg_mode_tok = str(args["seg_or_detect"] or "seg").strip().lower()
+        to_seg = seg_mode_tok not in {"detect", "detection", "bbox", "box"}
+        converter = labelme2yolo.Labelme2YOLO(
+            args["labelme2yolo"],
+            to_seg=to_seg,
+            output_dir=args["to"],
+        )
+        val_sz = 0.2 if args["val_size"] is None else float(args["val_size"])
+        test_sz = 0.0 if args["test_size"] is None else float(args["test_size"])
+        converter.convert(val_size=val_sz, test_size=test_sz)
         print("Done")
 
     if args["labelme2coco"] is not None:
         from annolid.annotation import labelme2coco
 
         coco_out_dir = args["to"] or os.path.join(args["labelme2coco"], "coco_dataset")
+        labels_file = args["labels"] or None
         label_gen = labelme2coco.convert(
             args["labelme2coco"],
             output_annotated_dir=coco_out_dir,
-            labels_file=args["labels"],
+            labels_file=labels_file,
             vis=args["vis"],
         )
         for progress_pct, content in label_gen:

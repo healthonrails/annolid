@@ -22,6 +22,8 @@ from typing import (
 )
 import yaml
 
+from annolid.datasets._utils import is_definitely_labelme_json
+
 __all__ = [
     "IMAGE_EXTENSIONS",
     "audit_coco_dataset",
@@ -368,8 +370,33 @@ def _is_yolo_yaml_dict(data: Mapping[str, Any]) -> bool:
     return bool(has_split and has_names)
 
 
-def _is_coco_json_file(path: Path) -> bool:
+_GENERIC_SPLIT_PREFIX_DIRS = frozenset(
+    {"train", "val", "valid", "validation", "test", "images"}
+)
+
+
+def _strip_leading_split_dirs(parts: Sequence[str]) -> List[str]:
+    out = [p for p in parts if p not in {"", "."}]
+    while len(out) > 1 and out[0].lower() in _GENERIC_SPLIT_PREFIX_DIRS:
+        out = out[1:]
+    return out
+
+
+def _is_coco_json_file(
+    path: Path,
+    *,
+    allowed_roots: Optional[Sequence[Path]] = None,
+) -> bool:
     if path.suffix.lower() != ".json" or path.name.endswith(".idx.json"):
+        return False
+    if allowed_roots:
+        try:
+            _enforce_allowed_read_path(
+                path, allowed_roots, context="COCO candidate JSON"
+            )
+        except PermissionError:
+            return False
+    if is_definitely_labelme_json(path):
         return False
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -383,17 +410,31 @@ def _is_coco_json_file(path: Path) -> bool:
     )
 
 
-def _find_yolo_yaml(root: Path) -> Optional[Path]:
+def _find_yolo_yaml(
+    root: Path,
+    *,
+    allowed_roots: Optional[Sequence[Path]] = None,
+) -> Optional[Path]:
+    def _is_allowed_yaml(cand: Path) -> Optional[Dict[str, Any]]:
+        if allowed_roots:
+            try:
+                cand = _enforce_allowed_read_path(
+                    cand, allowed_roots, context="YOLO YAML candidate"
+                )
+            except PermissionError:
+                return None
+        return _load_yaml_dict(cand)
+
     if root.is_file():
         if root.suffix.lower() in {".yaml", ".yml"}:
-            data = _load_yaml_dict(root)
+            data = _is_allowed_yaml(root)
             if data is not None and _is_yolo_yaml_dict(data):
                 return root
         return None
     for preferred in ("data.yaml", "dataset.yaml", "data.yml", "dataset.yml"):
         cand = root / preferred
         if cand.is_file():
-            data = _load_yaml_dict(cand)
+            data = _is_allowed_yaml(cand)
             if data is not None and _is_yolo_yaml_dict(data):
                 return cand
     yaml_candidates = sorted(
@@ -402,15 +443,19 @@ def _find_yolo_yaml(root: Path) -> Optional[Path]:
         if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
     )
     for cand in yaml_candidates:
-        data = _load_yaml_dict(cand)
+        data = _is_allowed_yaml(cand)
         if data is not None and _is_yolo_yaml_dict(data):
             return cand
     return None
 
 
-def _find_coco_json_files(root: Path) -> List[Tuple[str, Path]]:
+def _find_coco_json_files(
+    root: Path,
+    *,
+    allowed_roots: Optional[Sequence[Path]] = None,
+) -> List[Tuple[str, Path]]:
     if root.is_file():
-        if _is_coco_json_file(root):
+        if _is_coco_json_file(root, allowed_roots=allowed_roots):
             split = _canonical_split_name(root.stem) or _canonical_split_name(
                 root.parent.name
             )
@@ -438,7 +483,7 @@ def _find_coco_json_files(root: Path) -> List[Tuple[str, Path]]:
             if resolved in seen or not cand.is_file():
                 continue
             seen.add(resolved)
-            if _is_coco_json_file(cand):
+            if _is_coco_json_file(cand, allowed_roots=allowed_roots):
                 split = (
                     _canonical_split_name(cand.stem)
                     or _canonical_split_name(cand.parent.name)
@@ -460,13 +505,15 @@ def _find_coco_json_files(root: Path) -> List[Tuple[str, Path]]:
 
 def detect_training_dataset_format(
     target_path: str | Path,
+    *,
+    allowed_roots: Optional[Sequence[Path]] = None,
 ) -> Tuple[str, Optional[Path]]:
     """Detect whether ``target_path`` points to a YOLO, COCO, or LabelMe dataset."""
     root = Path(target_path).expanduser()
     if not root.exists():
         return "unknown", None
 
-    yolo_yaml = _find_yolo_yaml(root)
+    yolo_yaml = _find_yolo_yaml(root, allowed_roots=allowed_roots)
     if yolo_yaml is not None:
         return "yolo", yolo_yaml
 
@@ -480,7 +527,7 @@ def detect_training_dataset_format(
         ).is_dir():
             return "yolo", None
 
-    coco_files = _find_coco_json_files(root)
+    coco_files = _find_coco_json_files(root, allowed_roots=allowed_roots)
     if coco_files:
         return "coco", coco_files[0][1]
 
@@ -523,7 +570,13 @@ def _resolve_yolo_split_images(
     """Resolve a YOLO ``train``/``val``/``test`` YAML entry into concrete image paths."""
     items = entry if isinstance(entry, list) else [entry]
     images: List[Path] = []
+    seen_images: set[Path] = set()
     split_root: Optional[Path] = None
+
+    def _add_image(resolved_img: Path) -> None:
+        if resolved_img not in seen_images:
+            seen_images.add(resolved_img)
+            images.append(resolved_img)
 
     for item in items:
         raw = str(item or "").strip()
@@ -549,6 +602,23 @@ def _resolve_yolo_split_images(
                     Path(*prefix_parts) if prefix_parts else Path(raw_p.anchor)
                 )
                 pattern_str = "/".join(glob_parts)
+            else:
+                rel_parts = Path(raw.replace("\\", "/")).parts
+                prefix_parts = []
+                glob_parts = []
+                in_glob = False
+                for pt in rel_parts:
+                    if not in_glob and not any(ch in pt for ch in ("*", "?", "[")):
+                        prefix_parts.append(pt)
+                    else:
+                        in_glob = True
+                        glob_parts.append(pt)
+                if prefix_parts:
+                    base_for_glob = (dataset_root / Path(*prefix_parts)).resolve()
+                    pattern_str = "/".join(glob_parts)
+            base_for_glob = _enforce_allowed_read_path(
+                base_for_glob, allowed_roots, context=f"YOLO {split_name} glob base"
+            )
             matched = sorted(
                 p
                 for p in base_for_glob.glob(pattern_str)
@@ -567,7 +637,7 @@ def _resolve_yolo_split_images(
                 if split_root is None:
                     split_root = base_for_glob
                 for img in matched:
-                    images.append(
+                    _add_image(
                         _enforce_allowed_read_path(
                             img, allowed_roots, context=f"YOLO {split_name} image"
                         )
@@ -586,7 +656,7 @@ def _resolve_yolo_split_images(
                 split_root = cand
             for img in sorted(cand.rglob("*")):
                 if img.is_file() and img.suffix.lower() in IMAGE_EXTENSIONS:
-                    images.append(
+                    _add_image(
                         _enforce_allowed_read_path(
                             img, allowed_roots, context=f"YOLO {split_name} image"
                         )
@@ -617,9 +687,9 @@ def _resolve_yolo_split_images(
                 img_path = _enforce_allowed_read_path(
                     img_path, allowed_roots, context=f"YOLO {split_name} manifest image"
                 )
-                images.append(img_path)
+                _add_image(img_path)
         elif cand.is_file() and cand.suffix.lower() in IMAGE_EXTENSIONS:
-            images.append(cand)
+            _add_image(cand)
         else:
             severity = "error" if split_name == "train" else "warning"
             _emit_issue(
@@ -994,7 +1064,7 @@ def audit_yolo_dataset(
         Path(target_path), allowed_roots, context="YOLO dataset root"
     )
     issues: List[Dict[str, Any]] = []
-    yaml_path = _find_yolo_yaml(root)
+    yaml_path = _find_yolo_yaml(root, allowed_roots=allowed_roots)
     if yaml_path is not None:
         yaml_path = _enforce_allowed_read_path(
             yaml_path, allowed_roots, context="YOLO data.yaml"
@@ -1173,20 +1243,21 @@ def audit_yolo_dataset(
             if split_root is not None:
                 try:
                     rel_p = img_path.resolve().relative_to(split_root.resolve())
-                    if len(rel_p.parts) > 1:
-                        sample_rel_key = rel_p.as_posix()
+                    stripped_parts = _strip_leading_split_dirs(rel_p.parts)
+                    if stripped_parts:
+                        sample_rel_key = "/".join(stripped_parts)
                 except (ValueError, OSError):
                     pass
             split_samples[split_name].append((sample_rel_key, group))
             label_path = _yolo_label_path_for_image(img_path)
+            label_path = _enforce_allowed_read_path(
+                label_path, allowed_roots, context=f"YOLO {split_name} label"
+            )
             if not label_path.is_file():
                 missing_labels_in_split += 1
                 total_missing_label_files += 1
                 empty_frames += 1
                 continue
-            label_path = _enforce_allowed_read_path(
-                label_path, allowed_roots, context=f"YOLO {split_name} label"
-            )
             valid_objs, _errs = _validate_yolo_label_file(
                 label_path,
                 nc=nc,
@@ -1286,7 +1357,7 @@ def audit_coco_dataset(
         Path(target_path), allowed_roots, context="COCO dataset root"
     )
     issues: List[Dict[str, Any]] = []
-    coco_files = _find_coco_json_files(root)
+    coco_files = _find_coco_json_files(root, allowed_roots=allowed_roots)
 
     label_counts: Counter[str] = Counter()
     source_groups: set[str] = set()
@@ -1328,6 +1399,7 @@ def audit_coco_dataset(
             cat_by_id[cid] = str(cat.get("name") or f"category_{cid}")
 
         img_by_id: Dict[int, Dict[str, Any]] = {}
+        group_by_img_id: Dict[int, str] = {}
         for img in payload.get("images", []):
             if not isinstance(img, dict) or "id" not in img:
                 continue
@@ -1335,23 +1407,24 @@ def audit_coco_dataset(
                 iid = int(img["id"])
             except (TypeError, ValueError):
                 continue
+            if iid in img_by_id:
+                _emit_issue(
+                    issues,
+                    severity="warning",
+                    code="coco_duplicate_image_id",
+                    path=str(json_path),
+                    message=f"Duplicate COCO image id={iid} in {json_path.name}.",
+                )
+                continue
             img_by_id[iid] = img
             split_counts[split_name] += 1
             file_name = str(img.get("file_name") or "").strip()
             group = infer_source_group(
                 file_name or f"image_{iid}", group_regex=compiled_regex
             )
+            group_by_img_id[iid] = group
             norm_fn = file_name.replace("\\", "/").lstrip("/")
-            fn_parts = [p for p in Path(norm_fn).parts if p not in {"", "."}]
-            if fn_parts and fn_parts[0].lower() in {
-                "train",
-                "val",
-                "valid",
-                "validation",
-                "test",
-                "images",
-            }:
-                fn_parts = fn_parts[1:]
+            fn_parts = _strip_leading_split_dirs(Path(norm_fn).parts)
             sample_rel_key = "/".join(fn_parts) if fn_parts else str(iid)
             split_samples[split_name].append((sample_rel_key, group))
             if check_images:
@@ -1420,16 +1493,11 @@ def audit_coco_dataset(
             ann_count_per_img[iid] += 1
             label_counts[cat_by_id[cid]] += 1
 
-        for iid, img in img_by_id.items():
+        for iid in img_by_id:
             if ann_count_per_img.get(iid, 0) > 0:
                 labeled_frames += 1
                 labeled_by_split[split_name] += 1
-                file_name = str(img.get("file_name") or "").strip()
-                source_groups.add(
-                    infer_source_group(
-                        file_name or f"image_{iid}", group_regex=compiled_regex
-                    )
-                )
+                source_groups.add(group_by_img_id[iid])
             else:
                 empty_frames += 1
 
@@ -1467,7 +1535,7 @@ def audit_dataset_for_training(
     checked_target = _enforce_allowed_read_path(
         Path(target_path), allowed_roots, context="dataset root"
     )
-    fmt, _ = detect_training_dataset_format(checked_target)
+    fmt, _ = detect_training_dataset_format(checked_target, allowed_roots=allowed_roots)
     if fmt == "yolo":
         return audit_yolo_dataset(
             checked_target,

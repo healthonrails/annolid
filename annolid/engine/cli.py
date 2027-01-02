@@ -580,6 +580,13 @@ def _cmd_collect_labels(args: argparse.Namespace) -> int:
 def _cmd_index_to_yolo(args: argparse.Namespace) -> int:
     from annolid.services.export import build_yolo_dataset_from_index
 
+    kpt_dims = getattr(args, "kpt_dims", 3)
+    include_visibility = (
+        False
+        if bool(getattr(args, "no_visibility", False))
+        else (int(kpt_dims) == 3 if kpt_dims is not None else True)
+    )
+    pose_schema_arg = getattr(args, "pose_schema", None)
     summary = build_yolo_dataset_from_index(
         index_file=Path(args.index_file),
         output_dir=Path(args.output_dir),
@@ -589,6 +596,11 @@ def _cmd_index_to_yolo(args: argparse.Namespace) -> int:
         link_mode=str(args.link_mode),
         task=str(args.task),
         include_empty=bool(args.include_empty),
+        include_visibility=include_visibility,
+        pose_schema_path=Path(pose_schema_arg) if pose_schema_arg else None,
+        seed=int(getattr(args, "seed", 0) or 0),
+        group_by_source=bool(getattr(args, "group_by_source", False)),
+        overwrite=not bool(getattr(args, "no_overwrite", False)),
         keep_staging=bool(args.keep_staging),
     )
     print(json.dumps(summary, indent=2))
@@ -627,7 +639,7 @@ def _cmd_import_deeplabcut_training_data(args: argparse.Namespace) -> int:
         index_summary = index_labelme_dataset(
             sources=[labeled_data],
             index_file=index_file,
-            recursive=True,
+            recursive=not bool(args.no_recursive),
             include_empty=False,
             dedupe=True,
         )
@@ -682,7 +694,7 @@ def _cmd_import_pose(args: argparse.Namespace) -> int:
         index_summary = index_labelme_dataset(
             sources=[out_root],
             index_file=index_file,
-            recursive=True,
+            recursive=not bool(args.no_recursive),
             include_empty=False,
             dedupe=True,
         )
@@ -735,6 +747,7 @@ def _cmd_extract_frames(args: argparse.Namespace) -> int:
 
     extract_images = not bool(getattr(args, "no_extract", False))
     min_gap = getattr(args, "min_gap", None)
+    raw_max_candidates = getattr(args, "max_candidates", 600)
     cfg = FrameSelectionConfig(
         task=str(getattr(args, "task", None) or "general"),
         algo=str(args.algo or "kmeans"),
@@ -747,7 +760,9 @@ def _cmd_extract_frames(args: argparse.Namespace) -> int:
         image_format=str(args.image_format or "png"),
         start_seconds=args.start_seconds,
         end_seconds=args.end_seconds,
-        max_candidates=int(getattr(args, "max_candidates", 600) or 600),
+        max_candidates=(
+            int(raw_max_candidates) if raw_max_candidates is not None else 600
+        ),
         min_frame_gap=int(min_gap) if min_gap is not None else None,
         exclude_labeled=bool(getattr(args, "exclude_labeled", False)),
         seed_from_labeled=bool(getattr(args, "exclude_labeled", False)),
@@ -862,8 +877,10 @@ def _cmd_dino_kpseg_audit(args: argparse.Namespace) -> int:
         bbox_scale=float(args.bbox_scale),
     )
     if args.out:
+        from annolid.utils.atomic_io import atomic_write_json
+
         out_path = Path(args.out).expanduser().resolve()
-        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        atomic_write_json(out_path, report, indent=2)
     else:
         print(json.dumps(report, indent=2))
     return 0

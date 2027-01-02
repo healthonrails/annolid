@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import re
 import shutil
-import tempfile
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import yaml
-from PIL import Image
 
 import logging
+from annolid.datasets._utils import (
+    balanced_group_split_keys,
+    make_private_tempdir,
+    probe_image_size,
+)
 from annolid.utils.atomic_io import atomic_write_text, install_file
 
 logger = logging.getLogger(__name__)
@@ -120,6 +125,32 @@ def build_coco_spec_from_split_dirs(dataset_root: Path) -> Optional[Dict[str, An
     return payload
 
 
+def _iter_subdirs_up_to_depth(root: Path, *, max_depth: int) -> Iterable[Path]:
+    """Yield subdirectories of *root* in breadth-first sorted order up to *max_depth*."""
+    limit = max(1, int(max_depth))
+    queue: deque[Tuple[Path, int]] = deque([(root, 0)])
+    while queue:
+        current, depth = queue.popleft()
+        if depth >= limit:
+            continue
+        try:
+            children = sorted(
+                (
+                    entry
+                    for entry in os.scandir(current)
+                    if entry.is_dir(follow_symlinks=False)
+                ),
+                key=lambda e: e.name.lower(),
+            )
+        except OSError:
+            continue
+        for entry in children:
+            child_path = Path(entry.path)
+            yield child_path
+            if depth + 1 < limit:
+                queue.append((child_path, depth + 1))
+
+
 def build_coco_spec_from_dataset_path(path: Path) -> Optional[Dict[str, Any]]:
     candidate = Path(path).expanduser().resolve()
     if not candidate.is_dir():
@@ -139,19 +170,13 @@ def build_coco_spec_from_dataset_path(path: Path) -> Optional[Dict[str, Any]]:
     if payload is not None:
         return payload
 
-    for depth in (1, 2):
-        for pattern in (
-            "/".join(["*"] * depth + [name])
-            for name in _COCO_SPLIT_FILENAMES["train"] + _COCO_SPLIT_LOCAL_FILENAMES
-        ):
-            for json_path in candidate.glob(pattern):
-                parent = json_path.parent
-                payload = build_coco_spec_from_annotations_dir(parent)
-                if payload is not None:
-                    return payload
-                payload = build_coco_spec_from_split_dirs(parent.parent)
-                if payload is not None:
-                    return payload
+    for subdir in _iter_subdirs_up_to_depth(candidate, max_depth=2):
+        payload = build_coco_spec_from_annotations_dir(subdir)
+        if payload is not None:
+            return payload
+        payload = build_coco_spec_from_split_dirs(subdir)
+        if payload is not None:
+            return payload
     return None
 
 
@@ -172,36 +197,16 @@ def discover_coco_annotations_dir(
     if common.is_dir() and build_coco_spec_from_annotations_dir(common) is not None:
         return common
 
-    for split_dir_names in _COCO_SPLIT_DIRS.values():
-        for dir_name in split_dir_names:
-            split_dir = candidate / dir_name
-            if not split_dir.is_dir():
-                continue
-            for file_name in _COCO_SPLIT_LOCAL_FILENAMES:
-                if (split_dir / file_name).exists():
-                    return candidate
+    if build_coco_spec_from_split_dirs(candidate) is not None:
+        return candidate
 
-    depth = max(1, int(max_depth))
-    nested_names = (
-        tuple(name for names in _COCO_SPLIT_FILENAMES.values() for name in names)
-        + _COCO_SPLIT_LOCAL_FILENAMES
-    )
-    for name in nested_names:
-        for prefix in ("", "train/", "val/", "valid/", "validation/", "test/"):
-            pattern = (
-                "/".join(["*"] * depth + [prefix + name])
-                if prefix
-                else "/".join(["*"] * depth + [name])
-            )
-            for json_path in candidate.glob(pattern):
-                parent = json_path.parent
-                if (
-                    parent.is_dir()
-                    and build_coco_spec_from_annotations_dir(parent) is not None
-                ):
-                    return parent
-                if build_coco_spec_from_split_dirs(parent.parent) is not None:
-                    return parent.parent
+    for subdir in _iter_subdirs_up_to_depth(
+        candidate, max_depth=max(1, int(max_depth))
+    ):
+        if build_coco_spec_from_annotations_dir(subdir) is not None:
+            return subdir
+        if build_coco_spec_from_split_dirs(subdir) is not None:
+            return subdir
     return None
 
 
@@ -368,7 +373,7 @@ def materialize_coco_spec_as_yolo(
     target_dir = (
         Path(output_dir).expanduser().resolve()
         if output_dir is not None
-        else Path(tempfile.mkdtemp(prefix=f"{config_path.stem}_coco_yolo_")).resolve()
+        else make_private_tempdir(prefix=f"{config_path.stem}_coco_yolo_")
     )
     source_root = resolve_coco_root_path(
         config_path=config_path, payload=payload
@@ -380,7 +385,7 @@ def materialize_coco_spec_as_yolo(
 
     try:
         if target_task == "pose":
-            from annolid.segmentation.dino_kpseg.data import (
+            from annolid.segmentation.dino_kpseg.dataset_specs import (
                 load_coco_pose_spec,
                 materialize_coco_pose_as_yolo,
             )
@@ -472,8 +477,6 @@ def _materialize_coco_boxes_or_segments_as_yolo(
             raise ValueError(
                 f"Refusing to materialize YOLO dataset into COCO source root or ancestor: {output_dir}"
             )
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
 
     ann_cache: Dict[Path, Dict[str, Any]] = (
         loaded_anns if loaded_anns is not None else {}
@@ -485,6 +488,14 @@ def _materialize_coco_boxes_or_segments_as_yolo(
             cached = _load_json_dict(path)
             ann_cache[path] = cached
         return cached
+
+    # Validate and parse all existing split JSONs before clearing output_dir so
+    # corrupt inputs never destroy an existing materialized dataset.
+    for existing_ann in iter_existing_paths(ann_paths.values()):
+        _get_ann_payload(existing_ann)
+
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
 
     first_existing_ann = next(iter_existing_paths(ann_paths.values()), None)
     names, category_id_to_index = _load_categories(
@@ -657,7 +668,14 @@ def extract_coco_categories(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     for category in categories:
         if isinstance(category, dict):
             parsed.append(category)
-    return sorted(parsed, key=lambda category: int(category.get("id", 0)))
+
+    def _cat_sort_key(category: Dict[str, Any]) -> Tuple[int, int]:
+        cid = _safe_int(category.get("id"))
+        if cid is None:
+            return (1, 0)
+        return (0, cid)
+
+    return sorted(parsed, key=_cat_sort_key)
 
 
 def extract_coco_class_names(payload: Dict[str, Any]) -> List[str]:
@@ -715,6 +733,16 @@ def iter_existing_paths(paths: Iterable[Optional[Path]]) -> Iterable[Path]:
             yield path
 
 
+def _polygon_signed_area2(pts: Sequence[Tuple[float, float]]) -> float:
+    area2 = 0.0
+    n = len(pts)
+    for idx in range(n):
+        x1, y1 = pts[idx]
+        x2, y2 = pts[(idx + 1) % n]
+        area2 += x1 * y2 - x2 * y1
+    return area2
+
+
 def _merge_multi_segment(
     segments: List[List[Tuple[float, float]]],
 ) -> List[Tuple[float, float]]:
@@ -725,14 +753,21 @@ def _merge_multi_segment(
     if len(segments) == 1:
         return merged
 
+    # Harmonize winding direction so opposite-winding parts do not cancel in shoelace area.
+    if _polygon_signed_area2(merged) < 0.0:
+        merged.reverse()
+
     try:
         import numpy as np
     except ImportError:
         np = None  # type: ignore[assignment]
 
-    for seg in segments[1:]:
-        if len(seg) < 3:
+    for raw_seg in segments[1:]:
+        if len(raw_seg) < 3:
             continue
+        seg = list(raw_seg)
+        if _polygon_signed_area2(seg) < 0.0:
+            seg.reverse()
         best_i = 0
         best_j = 0
         if np is not None and len(merged) * len(seg) <= 2_000_000:
@@ -875,6 +910,10 @@ def _extract_coco_segmentation_polygon(
     if segments:
         return _merge_multi_segment(segments)
 
+    # Never synthesize a 4-corner rectangle mask from a crowd bbox when RLE could not decode.
+    if ann.get("iscrowd"):
+        return []
+
     # Fallback: convert bbox to a 4-corner polygon so mixed annotations stay valid YOLO-seg.
     bbox = ann.get("bbox")
     if isinstance(bbox, list) and len(bbox) >= 4:
@@ -948,11 +987,7 @@ def _convert_coco_split(
         height = _safe_int(image_rec.get("height")) or 0
         if width <= 0 or height <= 0:
             try:
-                from PIL import ImageOps
-
-                with Image.open(src_image) as pil:
-                    pil_t = ImageOps.exif_transpose(pil)
-                    width, height = pil_t.size
+                width, height = probe_image_size(src_image)
             except Exception:
                 continue
         if width <= 0 or height <= 0:
@@ -1128,15 +1163,15 @@ def _split_image_ids_for_val(
         grp = _infer_coco_image_group(id_to_file[image_id], image_id)
         groups.setdefault(grp, []).append(image_id)
     if len(groups) >= 2:
-        group_keys = sorted(groups.keys())
-        rng.shuffle(group_keys)
+        _train_grps, val_grps, _test_grps = balanced_group_split_keys(
+            {grp: len(ids) for grp, ids in groups.items()},
+            val_size=float(val_split),
+            test_size=0.0,
+            seed=int(seed),
+        )
         val_ids: set[int] = set()
-        for grp in group_keys:
-            if len(val_ids) >= val_count:
-                break
-            # Always keep at least one group in train.
-            if len(val_ids) + len(groups[grp]) < len(image_ids):
-                val_ids.update(groups[grp])
+        for grp in val_grps:
+            val_ids.update(groups[grp])
         if val_ids and len(val_ids) < len(image_ids):
             train_ids = {int(i) for i in image_ids if int(i) not in val_ids}
             return train_ids, val_ids
@@ -1237,7 +1272,7 @@ def _safe_int(value: Any) -> Optional[int]:
 def _safe_float(value: Any) -> Optional[float]:
     from annolid.utils.coerce import safe_float as _coerce_safe_float
 
-    return _coerce_safe_float(value, finite_only=False, reject_bool=False)
+    return _coerce_safe_float(value, finite_only=True, reject_bool=True)
 
 
 def _safe_bool(value: Any, *, default: bool) -> bool:

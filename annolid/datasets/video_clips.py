@@ -4,6 +4,7 @@ import bisect
 import itertools
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -12,6 +13,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from annolid.datasets._utils import sanitize_filename_component
 from annolid.domain.datasets import Config, FilePaths, ProcessingConfig
 from annolid.utils.atomic_io import atomic_write_text
 
@@ -191,15 +193,24 @@ def find_gaps(
     df: pd.DataFrame, video_duration: float, gap_duration: float
 ) -> List[Tuple[float, float]]:
     """Finds gaps between behavior events to sample as 'Others'."""
+    if gap_duration <= 0.0:
+        raise ValueError(f"gap_duration must be positive, got {gap_duration!r}")
     gaps: List[Tuple[float, float]] = []
     last_end_time = 0.0
 
     stops_by_behavior = _build_stop_times_by_behavior(df)
-    start_df = df[df["Event"] == "state start"].sort_values(by="Recording time")
-
+    start_df = df[df["Event"] == "state start"].copy()
+    start_times = []
     for rec_time, behavior in zip(start_df["Recording time"], start_df["Behavior"]):
-        start_time = float(rec_time)
+        try:
+            t_val = float(rec_time)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(t_val):
+            start_times.append((t_val, behavior))
+    start_times.sort(key=lambda item: item[0])
 
+    for start_time, behavior in start_times:
         if start_time - last_end_time >= gap_duration:
             gaps.append((last_end_time, start_time))
 
@@ -229,7 +240,10 @@ def sample_segments_from_gaps(
     config: Optional[Config] = None,
 ) -> List[AnnotationEntry]:
     """Samples segments from the gaps and returns annotation entries for 'Others' behavior."""
+    if gap_duration <= 0.0:
+        raise ValueError(f"gap_duration must be positive, got {gap_duration!r}")
     cfg = config or Config()
+    safe_video = sanitize_filename_component(video_name, fallback="video")
     entries: List[AnnotationEntry] = []
     for start, end in gaps:
         num_segments = int((end - start) // gap_duration)
@@ -238,7 +252,7 @@ def sample_segments_from_gaps(
             segment_end = segment_start + gap_duration
             segment_path = os.path.join(
                 cfg.file_paths.output_video_folder,
-                f"{video_name}_other_{segment_start:.2f}-{segment_end:.2f}.mp4",
+                f"{safe_video}_other_{segment_start:.2f}-{segment_end:.2f}.mp4",
             )
             extract_video_segment(
                 video_file_path, segment_start, segment_end, segment_path
@@ -262,36 +276,42 @@ def sample_limited_segments_from_gaps(
     behavior_label: str = "Others",
     *,
     config: Optional[Config] = None,
+    seed: Optional[int] = None,
 ) -> List[AnnotationEntry]:
-    """Samples a limited number of segments from the gaps."""
+    """Samples up to *max_count* segments uniformly across all candidate gaps."""
+    if gap_duration <= 0.0:
+        raise ValueError(f"gap_duration must be positive, got {gap_duration!r}")
+    if max_count <= 0:
+        return []
     cfg = config or Config()
-    entries: List[AnnotationEntry] = []
+    safe_video = sanitize_filename_component(video_name, fallback="video")
+    rng = random.Random(seed) if seed is not None else random
+
+    all_candidate_starts: List[float] = []
     for start, end in gaps:
-        num_possible_segments = int((end - start) // gap_duration)
-        num_to_sample = min(num_possible_segments, max_count - len(entries))
-        if num_to_sample > 0:
-            segment_starts = [
-                start + i * gap_duration for i in range(num_possible_segments)
-            ]
-            sampled_starts = random.sample(segment_starts, num_to_sample)
-            for segment_start in sorted(sampled_starts):
-                segment_end = segment_start + gap_duration
-                segment_path = os.path.join(
-                    cfg.file_paths.output_video_folder,
-                    f"{video_name}_other_{segment_start:.2f}-{segment_end:.2f}.mp4",
-                )
-                extract_video_segment(
-                    video_file_path, segment_start, segment_end, segment_path
-                )
-                entries.append(
-                    create_annotation_entry(
-                        behavior_label,
-                        segment_path,
-                        source_video=video_name,
-                    )
-                )
-                if len(entries) >= max_count:
-                    return entries
+        num_possible = int((end - start) // gap_duration)
+        for i in range(num_possible):
+            all_candidate_starts.append(start + i * gap_duration)
+    if not all_candidate_starts:
+        return []
+
+    sample_n = min(len(all_candidate_starts), int(max_count))
+    sampled_starts = sorted(rng.sample(all_candidate_starts, sample_n))
+    entries: List[AnnotationEntry] = []
+    for segment_start in sampled_starts:
+        segment_end = segment_start + gap_duration
+        segment_path = os.path.join(
+            cfg.file_paths.output_video_folder,
+            f"{safe_video}_other_{segment_start:.2f}-{segment_end:.2f}.mp4",
+        )
+        extract_video_segment(video_file_path, segment_start, segment_end, segment_path)
+        entries.append(
+            create_annotation_entry(
+                behavior_label,
+                segment_path,
+                source_video=video_name,
+            )
+        )
     return entries
 
 
@@ -308,8 +328,9 @@ def process_video_file(
     cfg = config or Config()
     try:
         df_events = parse_behavior_events(csv_path)
-        video_name = os.path.splitext(os.path.basename(video_file_path))[0].replace(
-            " ", "_"
+        video_name = sanitize_filename_component(
+            os.path.splitext(os.path.basename(video_file_path))[0],
+            fallback="video",
         )
         output_video_folder = cfg.file_paths.output_video_folder
         os.makedirs(output_video_folder, exist_ok=True)
@@ -324,7 +345,12 @@ def process_video_file(
         start_df = df_events[df_events["Event"] == "state start"]
 
         for rec_time, behavior in zip(start_df["Recording time"], start_df["Behavior"]):
-            start_time = float(rec_time)
+            try:
+                start_time = float(rec_time)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(start_time) or start_time < 0.0:
+                continue
             if behavior not in stops_by_behavior:
                 logger.warning(
                     "No stop events found for behavior '%s' in %s",
@@ -333,10 +359,13 @@ def process_video_file(
                 )
                 continue
             end_time = _find_earliest_stop(stops_by_behavior, behavior, start_time)
-            if end_time is not None:
+            if end_time is not None and end_time > start_time:
+                safe_behavior = sanitize_filename_component(
+                    behavior, fallback="behavior"
+                )
                 segment_path = os.path.join(
                     output_video_folder,
-                    f"{video_name}_{str(behavior).replace(' ', '_')}_{start_time:.2f}-{end_time:.2f}.mp4",
+                    f"{video_name}_{safe_behavior}_{start_time:.2f}-{end_time:.2f}.mp4",
                 )
                 extract_video_segment(
                     video_file_path, start_time, end_time, segment_path

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-import shutil
 import tempfile
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -439,17 +438,30 @@ def quantize_fastpose_onnx_int8(
         elif exclude_heads_only:
             excl.update(_collect_output_head_nodes(quant_input_path))
 
-        quantize_static(
-            model_input=str(quant_input_path),
-            model_output=str(out_path),
-            calibration_data_reader=_ArrayCalibReader(calib_inputs),
-            quant_format=QuantFormat.QDQ,
-            activation_type=act_qtype,
-            weight_type=QuantType.QInt8,
-            per_channel=bool(per_channel),
-            nodes_to_exclude=sorted(excl) if excl else None,
-            calibrate_method=calib_enum,
-            extra_options=extra_opts,
-        )
-    shutil.copyfile(meta_path, onnx_metadata_path_for(out_path))
+        tmp_out = out_path.with_name(f".{out_path.name}.tmp.onnx")
+        try:
+            quantize_static(
+                model_input=str(quant_input_path),
+                model_output=str(tmp_out),
+                calibration_data_reader=_ArrayCalibReader(calib_inputs),
+                quant_format=QuantFormat.QDQ,
+                activation_type=act_qtype,
+                weight_type=QuantType.QInt8,
+                per_channel=bool(per_channel),
+                nodes_to_exclude=sorted(excl) if excl else None,
+                calibrate_method=calib_enum,
+                extra_options=extra_opts,
+            )
+            tmp_out.replace(out_path)
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+    dst_meta = onnx_metadata_path_for(out_path)
+    if meta_path.resolve() != dst_meta.resolve():
+        from annolid.utils.atomic_io import install_file
+
+        install_file(meta_path, dst_meta, mode="copy", overwrite=True)
     return out_path

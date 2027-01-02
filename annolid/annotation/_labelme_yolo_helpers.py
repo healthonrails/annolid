@@ -190,41 +190,22 @@ def split_sequence_deterministic(
     rng = Random(int(seed))
 
     if group_by_source:
+        from annolid.datasets._utils import balanced_group_split_keys
+
         grouped: Dict[str, List[int]] = {}
         for idx, item in enumerate(items):
             grp = infer_item_source_group(item, root=root)
             grouped.setdefault(grp, []).append(idx)
         if len(grouped) >= 2:
-            group_names = sorted(grouped.keys())
-            rng.shuffle(group_names)
-            target_val = int(round(n * val_f)) if val_f > 1e-8 else 0
-            target_test = int(round(n * test_f)) if test_f > 1e-8 else 0
-            val_idxs: List[int] = []
-            test_idxs: List[int] = []
-            train_idxs: List[int] = []
-            for idx_pos, grp in enumerate(group_names):
-                members = grouped[grp]
-                remaining_groups = len(group_names) - idx_pos - 1
-                # Always keep at least one group for train.
-                if (
-                    target_val > 0
-                    and len(val_idxs) < target_val
-                    and (len(train_idxs) > 0 or remaining_groups >= 1)
-                ):
-                    val_idxs.extend(members)
-                elif (
-                    target_test > 0
-                    and len(test_idxs) < target_test
-                    and (len(train_idxs) > 0 or remaining_groups >= 1)
-                ):
-                    test_idxs.extend(members)
-                else:
-                    train_idxs.extend(members)
-            if not train_idxs:
-                if val_idxs:
-                    train_idxs.append(val_idxs.pop())
-                elif test_idxs:
-                    train_idxs.append(test_idxs.pop())
+            train_grps, val_grps, test_grps = balanced_group_split_keys(
+                {grp: len(members) for grp, members in grouped.items()},
+                val_size=val_f,
+                test_size=test_f,
+                seed=int(seed),
+            )
+            train_idxs = [i for grp in train_grps for i in grouped[grp]]
+            val_idxs = [i for grp in val_grps for i in grouped[grp]]
+            test_idxs = [i for grp in test_grps for i in grouped[grp]]
             return (
                 [items[i] for i in train_idxs],
                 [items[i] for i in val_idxs],
