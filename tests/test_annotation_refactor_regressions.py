@@ -128,7 +128,7 @@ def test_shape_identity_other_data_fallback_and_group_id_bool_rejection() -> Non
     assert ident.keypoint == "nose"
 
 
-def test_batch_relabel_symlink_escape_guard_and_store_sync_with_manual_json(
+def test_batch_relabel_symlink_escape_guard_and_dual_storage_precedence(
     tmp_path: Path,
 ) -> None:
     from annolid.annotation.batch_relabel import collect_label_counts, run_batch_relabel
@@ -150,7 +150,7 @@ def test_batch_relabel_symlink_escape_guard_and_store_sync_with_manual_json(
     except OSError:
         pytest.skip("symlinks unavailable in this environment")
 
-    # Frame 0 exists in BOTH manual JSON and NDJSON store: both must update!
+    # Frame 0 has a manual disk JSON shadowing NDJSON frame 0; frame 1 lives only in NDJSON.
     frame0_json = root / f"{root.name}_000000000.json"
     frame0_json.write_text(
         json.dumps(
@@ -181,9 +181,22 @@ def test_batch_relabel_symlink_escape_guard_and_store_sync_with_manual_json(
             ],
         },
     )
+    store.put_frame(
+        1,
+        {
+            "imagePath": f"{root.name}_000000001.png",
+            "shapes": [
+                {
+                    "label": "old_lbl",
+                    "shape_type": "point",
+                    "points": [[8.0, 8.0]],
+                }
+            ],
+        },
+    )
 
     counts = collect_label_counts(root=root)
-    assert counts.get("old_lbl", 0) >= 1
+    assert counts == {"old_lbl": 2}
 
     res = run_batch_relabel(
         root=root,
@@ -194,17 +207,20 @@ def test_batch_relabel_symlink_escape_guard_and_store_sync_with_manual_json(
     )
     assert res.json_files_updated == 1
     assert res.records_updated == 1
+    assert res.shapes_renamed == 2
     # Symlink target outside root must NOT be modified
     assert (
         json.loads(secret_json.read_text(encoding="utf-8"))["shapes"][0]["label"]
         == "old_lbl"
     )
-    # Both manual JSON and NDJSON store frame 0 must now have new_lbl
+    # Authoritative manual JSON (frame 0) and non-shadowed NDJSON (frame 1) updated
     assert (
         json.loads(frame0_json.read_text(encoding="utf-8"))["shapes"][0]["label"]
         == "new_lbl"
     )
-    assert store.get_frame(0)["shapes"][0]["label"] == "new_lbl"
+    assert store.get_frame(1)["shapes"][0]["label"] == "new_lbl"
+    # Shadowed NDJSON frame 0 was skipped per disk-overrides-NDJSON precedence
+    assert store.get_frame(0)["shapes"][0]["label"] == "old_lbl"
 
 
 def test_polygon_constraints_multi_same_class_parents_and_shared_id_reset() -> None:

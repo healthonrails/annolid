@@ -328,6 +328,7 @@ def run_batch_relabel(
     shapes_renamed = 0
     records_updated = 0
     backups_created = 0
+    disk_frames_by_dir: Dict[Path, Set[int]] = {}
 
     if include_json_files:
         json_candidates = [
@@ -349,9 +350,13 @@ def run_batch_relabel(
                     f"Scanning JSON files ({idx}/{total_j})...",
                 )
             json_scanned += 1
-            changed_shapes, changed_file, _frame_num, backed_up = _process_labelme_json(
+            changed_shapes, changed_file, frame_num, backed_up = _process_labelme_json(
                 path, old, new, dry_run=dry_run, backup=backup
             )
+            if frame_num is not None:
+                disk_frames_by_dir.setdefault(path.parent.resolve(), set()).add(
+                    int(frame_num)
+                )
             shapes_renamed += int(changed_shapes)
             if changed_file:
                 json_updated += 1
@@ -375,8 +380,7 @@ def run_batch_relabel(
                     f"Scanning NDJSON store {path.name} ({idx}/{total_s})...",
                 )
             store_scanned += 1
-            # Keep NDJSON stores synchronized even for frames that also have a
-            # per-frame disk JSON so dual-storage never drifts after relabeling.
+            skip_frames = disk_frames_by_dir.get(path.parent.resolve())
             changed_shapes, changed_rows, changed_file, backed_up = (
                 _process_annotation_store(
                     path,
@@ -384,7 +388,7 @@ def run_batch_relabel(
                     new,
                     dry_run=dry_run,
                     backup=backup,
-                    skip_frames=None,
+                    skip_frames=skip_frames,
                 )
             )
             shapes_renamed += int(changed_shapes)
