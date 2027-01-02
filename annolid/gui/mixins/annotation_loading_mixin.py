@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 from qtpy import QtCore
@@ -87,6 +88,8 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             # Reset undo baseline to the loaded file state so pressing Undo
             # immediately after opening a labeled image does not wipe all shapes.
             canvas.shapesBackups = []
+        if canvas is not None and hasattr(canvas, "shapesRedoBackups"):
+            canvas.shapesRedoBackups = []
         self.loadShapes(s)
         return s
 
@@ -234,6 +237,10 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             self.canvas.setNegativeFrame(False)
         if hasattr(self.canvas, "setBehaviorText"):
             self.canvas.setBehaviorText(None)
+        if hasattr(self.canvas, "shapesBackups"):
+            self.canvas.shapesBackups = []
+        if hasattr(self.canvas, "shapesRedoBackups"):
+            self.canvas.shapesRedoBackups = []
         self.loadShapes(inferred_shapes, replace=True)
         if getattr(self, "caption_widget", None) is not None:
             self.caption_widget.set_caption("")
@@ -277,6 +284,11 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             if shape_payload and isinstance(shape_payload[0], dict):
                 self.loadLabels(shape_payload)
             else:
+                canvas_obj = getattr(self, "canvas", None)
+                if canvas_obj is not None and hasattr(canvas_obj, "shapesBackups"):
+                    canvas_obj.shapesBackups = []
+                if canvas_obj is not None and hasattr(canvas_obj, "shapesRedoBackups"):
+                    canvas_obj.shapesRedoBackups = []
                 self.loadShapes(shape_payload or [], replace=True)
 
         if label_path.exists():
@@ -969,6 +981,8 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             canvas = getattr(self, "canvas", None)
             if canvas is not None and hasattr(canvas, "shapesBackups"):
                 canvas.shapesBackups = []
+            if canvas is not None and hasattr(canvas, "shapesRedoBackups"):
+                canvas.shapesRedoBackups = []
             self.loadShapes(frame_shapes)
             label_loaded = True
 
@@ -1047,8 +1061,21 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
         canvas = getattr(self, "canvas", None)
         if canvas is not None and hasattr(canvas, "setNegativeFrame"):
             canvas.setNegativeFrame(False)
+        if canvas is not None and hasattr(canvas, "setBehaviorText"):
+            canvas.setBehaviorText(None)
         if canvas is not None and hasattr(canvas, "shapesBackups"):
             canvas.shapesBackups = []
+        if canvas is not None and hasattr(canvas, "shapesRedoBackups"):
+            canvas.shapesRedoBackups = []
+        if hasattr(self, "update_flags_from_file"):
+            try:
+                self.update_flags_from_file(SimpleNamespace(flags={}))
+            except Exception:
+                logger.debug(
+                    "Failed clearing file flags for unlabeled frame %s.",
+                    frame_number,
+                    exc_info=True,
+                )
         self.loadShapes(fallback_shapes)
         if canvas is not None and hasattr(canvas, "recordPoseTrailFrame"):
             try:

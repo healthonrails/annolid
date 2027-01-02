@@ -51,6 +51,7 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
 
         self._owns_manager = task_manager is None
         self._task_manager = task_manager or BackgroundTaskManager(self)
+        self._manager_shutdown = False
         self._active_task_id: Optional[str] = None
         self._last_materialize_result: Optional[MaterializeResult] = None
         self._last_merge_result: Optional[MergeResult] = None
@@ -592,6 +593,30 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
                 exc_info=True,
             )
 
+    def _ensure_task_manager(self) -> BackgroundTaskManager:
+        if self._owns_manager and self._manager_shutdown:
+            self._task_manager = BackgroundTaskManager(self)
+            self._manager_shutdown = False
+        return self._task_manager
+
+    def _handle_task_finished(self, rec: object, *, label: str) -> None:
+        rec_id = getattr(rec, "task_id", None)
+        if (
+            rec_id is not None
+            and self._active_task_id is not None
+            and rec_id != self._active_task_id
+        ):
+            return
+        self._active_task_id = None
+        if self._closed:
+            return
+        if getattr(rec, "status", None) == "cancelled":
+            try:
+                self.status_label.setText(f"{label} cancelled.")
+            except RuntimeError:
+                logger.debug("Ignored %s cancel status update after teardown.", label)
+        self._set_running_state(False)
+
     def _cancel_active(self) -> None:
         if self._active_task_id:
             self._task_manager.cancel(self._active_task_id)
@@ -666,12 +691,10 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("Ignored materialize error update after teardown.")
 
-        def _on_finished(_rec) -> None:
-            self._active_task_id = None
-            if not self._closed:
-                self._set_running_state(False)
+        def _on_finished(rec) -> None:
+            self._handle_task_finished(rec, label="Sync")
 
-        self._active_task_id = self._task_manager.submit(
+        self._active_task_id = self._ensure_task_manager().submit(
             title,
             _worker,
             category="storage",
@@ -766,12 +789,10 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("Ignored merge error update after teardown.")
 
-        def _on_finished(_rec) -> None:
-            self._active_task_id = None
-            if not self._closed:
-                self._set_running_state(False)
+        def _on_finished(rec) -> None:
+            self._handle_task_finished(rec, label="Merge")
 
-        self._active_task_id = self._task_manager.submit(
+        self._active_task_id = self._ensure_task_manager().submit(
             title,
             _worker,
             category="storage",
@@ -839,12 +860,10 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("Ignored snapshot error update after teardown.")
 
-        def _on_finished(_rec) -> None:
-            self._active_task_id = None
-            if not self._closed:
-                self._set_running_state(False)
+        def _on_finished(rec) -> None:
+            self._handle_task_finished(rec, label="Snapshot")
 
-        self._active_task_id = self._task_manager.submit(
+        self._active_task_id = self._ensure_task_manager().submit(
             title,
             _worker,
             category="storage",
@@ -913,12 +932,10 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("Ignored restore error update after teardown.")
 
-        def _on_finished(_rec) -> None:
-            self._active_task_id = None
-            if not self._closed:
-                self._set_running_state(False)
+        def _on_finished(rec) -> None:
+            self._handle_task_finished(rec, label="Restore")
 
-        self._active_task_id = self._task_manager.submit(
+        self._active_task_id = self._ensure_task_manager().submit(
             title,
             _worker,
             category="storage",
@@ -1003,12 +1020,10 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("Ignored group-split error update after teardown.")
 
-        def _on_finished(_rec) -> None:
-            self._active_task_id = None
-            if not self._closed:
-                self._set_running_state(False)
+        def _on_finished(rec) -> None:
+            self._handle_task_finished(rec, label="Group split")
 
-        self._active_task_id = self._task_manager.submit(
+        self._active_task_id = self._ensure_task_manager().submit(
             title,
             _worker,
             category="storage",
@@ -1021,6 +1036,7 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: QtCore.QEvent) -> None:
         self._closed = False
+        self._ensure_task_manager()
         super().showEvent(event)
 
     def _cleanup_on_close(self) -> None:
@@ -1028,8 +1044,9 @@ class AnnotationStorageToolsDialog(QtWidgets.QDialog):
         if self._active_task_id:
             self._task_manager.cancel(self._active_task_id)
             self._active_task_id = None
-        if self._owns_manager:
+        if self._owns_manager and not self._manager_shutdown:
             self._task_manager.shutdown(wait_ms=1000)
+            self._manager_shutdown = True
 
     def done(self, result: int) -> None:
         self._cleanup_on_close()

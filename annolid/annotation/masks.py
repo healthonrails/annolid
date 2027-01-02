@@ -4,9 +4,18 @@ import numpy as np
 import pycocotools.mask as mask_util
 
 
+def _to_binary_mask_u8(mask) -> np.ndarray:
+    arr = np.asarray(mask)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[:, :, 0]
+    if arr.dtype == np.bool_:
+        return np.ascontiguousarray(arr.astype(np.uint8))
+    return np.ascontiguousarray((arr > 0).astype(np.uint8))
+
+
 def binary_mask_to_coco_rle(binary_mask):
-    # Ensure the binary mask is in the correct format (numpy array with dtype=bool)
-    binary_mask = np.asarray(binary_mask, dtype=np.uint8)
+    # Ensure the binary mask is a 2D uint8 {0, 1} array (handles float (0, 1) masks too).
+    binary_mask = _to_binary_mask_u8(binary_mask)
 
     # Convert the binary mask to COCO RLE format
     coco_rle = mask_util.encode(np.asfortranarray(binary_mask))
@@ -29,9 +38,10 @@ def mask_to_polygons(
     """
     convert predicted mask to polygons
     """
-    # for cv2 versions that do not support incontiguous array
-    mask = np.ascontiguousarray(mask)
-    mask = mask.astype(np.uint8)
+    if max_vertices is not None and int(max_vertices) < 3:
+        raise ValueError(f"max_vertices must be >= 3 or None, got {max_vertices!r}.")
+    # Binarize safely (handles float masks in (0, 1) and contiguous layout for cv2).
+    mask = _to_binary_mask_u8(mask)
     # cv2.RETER_CCOMP flag retrieves all the contours
     # the arranges them to a 2-level hierarchy.
     res = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
@@ -103,10 +113,28 @@ def mask_to_polygons(
 
 
 def _parse_rle_input(mask):
-    """Parse a stringified RLE dict safely, leaving dict/list inputs unchanged."""
-    if isinstance(mask, str):
-        return ast.literal_eval(mask)
-    return mask
+    """Parse a stringified or uncompressed COCO RLE into compressed RLE format."""
+    parsed = ast.literal_eval(mask) if isinstance(mask, str) else mask
+    if isinstance(parsed, dict) and isinstance(parsed.get("counts"), list):
+        size = parsed.get("size")
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            return mask_util.frPyObjects(parsed, int(size[0]), int(size[1]))
+    elif isinstance(parsed, list):
+        normalized = []
+        changed = False
+        for item in parsed:
+            if isinstance(item, dict) and isinstance(item.get("counts"), list):
+                size = item.get("size")
+                if isinstance(size, (list, tuple)) and len(size) == 2:
+                    normalized.append(
+                        mask_util.frPyObjects(item, int(size[0]), int(size[1]))
+                    )
+                    changed = True
+                    continue
+            normalized.append(item)
+        if changed:
+            return normalized
+    return parsed
 
 
 def _squeeze_decoded_mask_2d(mask_array):

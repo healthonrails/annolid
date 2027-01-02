@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import math
 from typing import Any
 
 
@@ -25,9 +26,12 @@ class Event:
         self.description = description
         self.notes = notes
         self.location = location
-        self.participants: list[str] | None = (
-            list(participants) if participants is not None else None
-        )
+        if participants is None:
+            self.participants: list[str] | None = None
+        elif isinstance(participants, str):
+            self.participants = [participants] if participants else []
+        else:
+            self.participants = list(participants)
 
     def __repr__(self) -> str:
         return (
@@ -54,9 +58,20 @@ class Event:
         self.color = color
 
     def is_valid(self) -> bool:
-        """Return True when the start and end times are ordered (or open-ended)."""
-        if self.end_time is not None and self.start_time > self.end_time:
+        """Return True when start/end times are finite and ordered (or open-ended)."""
+        try:
+            start = float(self.start_time)
+        except (TypeError, ValueError):
             return False
+        if not math.isfinite(start):
+            return False
+        if self.end_time is not None:
+            try:
+                end = float(self.end_time)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(end) or start > end:
+                return False
         return True
 
     def to_dict(self) -> dict[str, Any]:

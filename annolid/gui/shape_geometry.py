@@ -28,6 +28,8 @@ def oriented_rect_from_three_points(
     x0, y0 = point_xy(p0)
     x1, y1 = point_xy(p1)
     x2, y2 = point_xy(p2)
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1, x2, y2)):
+        return None
     ux = x1 - x0
     uy = y1 - y0
     edge_len = math.hypot(ux, uy)
@@ -193,8 +195,13 @@ def intersect_segment_with_bounds(
     """
     max_x = max(0.0, float(width) - 1.0)
     max_y = max(0.0, float(height) - 1.0)
-    x1, y1 = clamp_point_to_bounds(*point_xy(p1), width=width, height=height)
+    raw_x1, raw_y1 = point_xy(p1)
+    if not (math.isfinite(raw_x1) and math.isfinite(raw_y1)):
+        return (0.0, 0.0)
+    x1, y1 = clamp_point_to_bounds(raw_x1, raw_y1, width=width, height=height)
     x2, y2 = point_xy(p2)
+    if not (math.isfinite(x2) and math.isfinite(y2)):
+        return (x1, y1)
     dx = x2 - x1
     dy = y2 - y1
     if abs(dx) <= 1e-12 and abs(dy) <= 1e-12:
@@ -232,9 +239,13 @@ def shape_bounds(shape: Any) -> Optional[Tuple[float, float, float, float]]:
 
     if shape_type == "mask" and mask is not None and points:
         x0, y0 = point_xy(points[0])
+        if not (math.isfinite(x0) and math.isfinite(y0)):
+            return None
         h, w = mask.shape[:2]
         if len(points) >= 2:
             x1, y1 = point_xy(points[1])
+            if not (math.isfinite(x1) and math.isfinite(y1)):
+                return None
             return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
         return (x0, y0, x0 + float(w), y0 + float(h))
 

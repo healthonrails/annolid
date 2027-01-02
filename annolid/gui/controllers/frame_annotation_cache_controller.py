@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from annolid.gui.label_file import LabelFile
-from annolid.gui.mixins.annotation_shape_loader import (
+from annolid.gui.annotation_shape_loader import (
     build_fast_tracking_bbox_shape,
     generated_store_candidate_path,
     nearest_frame_at_or_before,

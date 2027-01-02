@@ -1170,7 +1170,11 @@ class PoseSchema:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PoseSchema":
-        keypoints_raw = data.get("keypoints") or []
+        keypoints_raw = data.get("keypoints")
+        if isinstance(keypoints_raw, (str, bytes)) or not isinstance(
+            keypoints_raw, Iterable
+        ):
+            keypoints_raw = []
         keypoints: List[str] = []
         for item in keypoints_raw:
             name = _clean_name(item)
@@ -1189,13 +1193,21 @@ class PoseSchema:
         if flip_idx is not None and not isinstance(flip_idx, list):
             flip_idx = None
         if isinstance(flip_idx, list):
-            try:
-                flip_idx = [int(v) for v in flip_idx]
-            except Exception:
-                flip_idx = None
+            parsed_flip: List[int] = []
+            valid_flip = True
+            for v in flip_idx:
+                if isinstance(v, bool) or not isinstance(v, int):
+                    valid_flip = False
+                    break
+                parsed_flip.append(int(v))
+            flip_idx = parsed_flip if valid_flip else None
 
         instance_separator = _clean_name(data.get("instance_separator")) or "_"
-        instances_raw = data.get("instances") or []
+        instances_raw = data.get("instances")
+        if isinstance(instances_raw, (str, bytes)) or not isinstance(
+            instances_raw, Iterable
+        ):
+            instances_raw = []
         instances: List[str] = []
         for item in instances_raw:
             name = _clean_name(item)
@@ -1406,6 +1418,19 @@ class PoseSchema:
     def validate(self) -> List[str]:
         """Return a list of schema consistency warnings (empty when fully valid)."""
         issues: List[str] = []
+        if isinstance(self.keypoints, (str, bytes)) or not isinstance(
+            self.keypoints, (list, tuple)
+        ):
+            issues.append(
+                "Schema keypoints must be a list of strings, not a bare string."
+            )
+            return issues
+        if isinstance(self.instances, (str, bytes)) or not isinstance(
+            self.instances, (list, tuple)
+        ):
+            issues.append(
+                "Schema instances must be a list of strings, not a bare string."
+            )
         seen_kps: set[str] = set()
         for kp in self.keypoints:
             name = _clean_name(kp)
@@ -1467,7 +1492,10 @@ class PoseSchema:
                 issues.append(
                     f"flip_idx length ({n}) does not match keypoints count ({len(self.keypoints)})."
                 )
-            elif any(not isinstance(v, int) or v < 0 or v >= n for v in self.flip_idx):
+            elif any(
+                isinstance(v, bool) or not isinstance(v, int) or v < 0 or v >= n
+                for v in self.flip_idx
+            ):
                 issues.append("flip_idx contains out-of-range index values.")
             elif any(self.flip_idx[self.flip_idx[i]] != i for i in range(n)):
                 issues.append("flip_idx is not symmetric (flip_idx[flip_idx[i]] != i).")
@@ -1522,28 +1550,56 @@ class PoseSchema:
     def compute_flip_idx(
         self, keypoint_order: Optional[Sequence[str]] = None
     ) -> Optional[List[int]]:
-        order = list(keypoint_order or self.keypoints)
+        order = (
+            list(keypoint_order) if keypoint_order is not None else list(self.keypoints)
+        )
         if not order:
             return None
-        if self.flip_idx is not None and len(self.flip_idx) == len(order):
-            if keypoint_order is None or order == list(self.keypoints):
-                return list(self.flip_idx)
-            # Remap explicit flip_idx when keypoint_order is a permutation of self.keypoints.
-            if len(self.keypoints) == len(order) and set(order) == set(self.keypoints):
-                self_index = {name: idx for idx, name in enumerate(self.keypoints)}
-                order_index = {name: idx for idx, name in enumerate(order)}
-                remapped: List[int] = []
-                valid = True
-                for name in order:
-                    src_i = self_index[name]
-                    target_i = self.flip_idx[src_i]
-                    if not (0 <= target_i < len(self.keypoints)):
-                        valid = False
-                        break
-                    partner_name = self.keypoints[target_i]
-                    remapped.append(order_index[partner_name])
-                if valid:
-                    return remapped
+
+        def _is_valid_involution(indices: Sequence[Any], n: int) -> bool:
+            if len(indices) != n:
+                return False
+            if any(
+                isinstance(v, bool) or not isinstance(v, int) or v < 0 or v >= n
+                for v in indices
+            ):
+                return False
+            return all(indices[indices[i]] == i for i in range(n))
+
+        if self.flip_idx is not None:
+            if _is_valid_involution(self.flip_idx, len(order)):
+                if keypoint_order is None or order == list(self.keypoints):
+                    return [int(v) for v in self.flip_idx]
+                # Remap explicit flip_idx when keypoint_order is a permutation of self.keypoints.
+                if len(self.keypoints) == len(order) and set(order) == set(
+                    self.keypoints
+                ):
+                    self_index = {name: idx for idx, name in enumerate(self.keypoints)}
+                    order_index = {name: idx for idx, name in enumerate(order)}
+                    remapped: List[int] = []
+                    valid = True
+                    for name in order:
+                        src_i = self_index[name]
+                        target_i = int(self.flip_idx[src_i])
+                        if not (0 <= target_i < len(self.keypoints)):
+                            valid = False
+                            break
+                        partner_name = self.keypoints[target_i]
+                        remapped.append(order_index[partner_name])
+                    if valid and _is_valid_involution(remapped, len(order)):
+                        return remapped
+            elif (
+                self.instances
+                and _is_valid_involution(self.flip_idx, len(self.keypoints))
+                and order == self.expand_keypoints()
+            ):
+                base_n = len(self.keypoints)
+                expanded_flip: List[int] = []
+                for inst_idx in range(len(self.instances)):
+                    offset = inst_idx * base_n
+                    expanded_flip.extend(offset + int(v) for v in self.flip_idx)
+                if _is_valid_involution(expanded_flip, len(order)):
+                    return expanded_flip
 
         index_by_name = {name: idx for idx, name in enumerate(order)}
         flip = list(range(len(order)))
@@ -1553,7 +1609,10 @@ class PoseSchema:
             nonlocal applied_any
             li = index_by_name.get(left)
             ri = index_by_name.get(right)
-            if li is None or ri is None:
+            if li is None or ri is None or li == ri:
+                return
+            # Guard involution invariant: do not overwrite an already-paired endpoint.
+            if flip[li] != li or flip[ri] != ri:
                 return
             flip[li] = ri
             flip[ri] = li
@@ -1705,18 +1764,10 @@ class PoseSchema:
                     self.flip_idx = None
 
         def strip_pair(pair: Tuple[str, str]) -> Optional[Tuple[str, str]]:
-            a_parts = [p.strip() for p in str(pair[0] or "").strip().split(sep)]
-            b_parts = [p.strip() for p in str(pair[1] or "").strip().split(sep)]
-            a = (
-                sep.join(a_parts[prefix_tokens:]).strip()
-                if len(a_parts) > prefix_tokens
-                else str(pair[0] or "").strip()
-            )
-            b = (
-                sep.join(b_parts[prefix_tokens:]).strip()
-                if len(b_parts) > prefix_tokens
-                else str(pair[1] or "").strip()
-            )
+            _inst_a, a = self.strip_instance_prefix(str(pair[0] or "").strip())
+            _inst_b, b = self.strip_instance_prefix(str(pair[1] or "").strip())
+            a = a.strip()
+            b = b.strip()
             if not a or not b or a == b:
                 return None
             return a, b
@@ -1734,6 +1785,15 @@ class PoseSchema:
             if stripped:
                 new_pairs.append(stripped)
         self.symmetry_pairs = dedup_undirected_pairs(new_pairs)
+
+        if self.keypoint_descriptions:
+            rekeyed_descs: Dict[str, str] = {}
+            for raw_k, desc in self.keypoint_descriptions.items():
+                _inst_k, base_k = self.strip_instance_prefix(str(raw_k or "").strip())
+                key_name = base_k.strip() or str(raw_k or "").strip()
+                if key_name and key_name not in rekeyed_descs:
+                    rekeyed_descs[key_name] = desc
+            self.keypoint_descriptions = rekeyed_descs
 
     @staticmethod
     def infer_edges(

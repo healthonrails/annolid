@@ -111,18 +111,53 @@ _INSECT_BODY_PART_ALIASES: Dict[str, str] = {
 
 
 def _find_sidecar_image(json_path: Path, payload: Mapping[str, Any]) -> Optional[Path]:
+    base_dir = (
+        json_path.expanduser().resolve()
+        if json_path.is_dir()
+        else json_path.parent.expanduser().resolve()
+    )
     image_path_raw = payload.get("imagePath")
     if isinstance(image_path_raw, str) and image_path_raw.strip():
-        cand = Path(image_path_raw.strip())
-        if not cand.is_absolute():
-            cand = json_path.parent / cand
-        if cand.is_file():
-            return cand
-    base = json_path.with_suffix("")
-    for ext in _IMAGE_EXTS:
-        cand = base.with_suffix(ext)
-        if cand.is_file():
-            return cand
+        normalized = image_path_raw.strip().replace("\\", "/")
+        has_win_drive = len(normalized) >= 2 and normalized[1] == ":"
+        if not has_win_drive:
+            rel = Path(normalized)
+            if not rel.is_absolute():
+                try:
+                    cand = (base_dir / rel).resolve()
+                except OSError:
+                    cand = None
+                if (
+                    cand is not None
+                    and cand.is_relative_to(base_dir)
+                    and cand.suffix.lower() in _IMAGE_EXTS
+                    and cand.is_file()
+                ):
+                    return cand
+        # Fallback to plain basename inside the annotation directory (never escaping base_dir).
+        basename = Path(normalized).name
+        if basename and basename not in {".", ".."}:
+            try:
+                local_cand = (base_dir / basename).resolve()
+            except OSError:
+                local_cand = None
+            if (
+                local_cand is not None
+                and local_cand.is_relative_to(base_dir)
+                and local_cand.suffix.lower() in _IMAGE_EXTS
+                and local_cand.is_file()
+            ):
+                return local_cand
+    if not json_path.is_dir():
+        base = json_path.with_suffix("")
+        for ext in _IMAGE_EXTS:
+            cand = base.with_suffix(ext)
+            try:
+                resolved_cand = cand.resolve()
+            except OSError:
+                continue
+            if resolved_cand.is_relative_to(base_dir) and resolved_cand.is_file():
+                return resolved_cand
     return None
 
 
@@ -589,23 +624,47 @@ def _solve_body_part_frame_instances(
 
     frame_instances: List[PoseInstance] = []
     if has_explicit_parents:
-        by_parent: Dict[str, Dict[str, Any]] = {}
-        parent_order: List[str] = []
+        # Detect whether the same explicit parent name appears with multiple
+        # distinct group_ids on overlapping part channels (same-class multi-animal).
+        gids_per_parent_chan: Dict[Tuple[str, str], set[Any]] = {}
         for item in rasterized:
             if item["explicit_inst"] and item["explicit_kp"]:
                 pname = item["explicit_inst"]
                 kp_clean = _strip_part_query_suffix(item["explicit_kp"]).lower()
                 p_chan = part_aliases.get(kp_clean)
-                if pname not in by_parent:
-                    by_parent[pname] = {
+                if p_chan is not None and item["gid"] is not None:
+                    gids_per_parent_chan.setdefault((pname, p_chan), set()).add(
+                        item["gid"]
+                    )
+        split_by_gid_parents = {
+            pname
+            for (pname, _ch), gids in gids_per_parent_chan.items()
+            if len(gids) > 1
+        }
+
+        by_parent: Dict[Tuple[str, Any], Dict[str, Any]] = {}
+        parent_order: List[Tuple[str, Any]] = []
+        for item in rasterized:
+            if item["explicit_inst"] and item["explicit_kp"]:
+                pname = item["explicit_inst"]
+                kp_clean = _strip_part_query_suffix(item["explicit_kp"]).lower()
+                p_chan = part_aliases.get(kp_clean)
+                pkey: Tuple[str, Any] = (
+                    (pname, item["gid"])
+                    if pname in split_by_gid_parents
+                    else (pname, None)
+                )
+                if pkey not in by_parent:
+                    by_parent[pkey] = {
+                        "parent_name": pname,
                         "parent_mask": None,
                         "parts": {},
                         "ears": [],
                         "score": item["score"],
                         "gid": item["gid"],
                     }
-                    parent_order.append(pname)
-                bucket = by_parent[pname]
+                    parent_order.append(pkey)
+                bucket = by_parent[pkey]
                 if p_chan == "ear" and not insect_mode:
                     bucket["ears"].append(item["mask"])
                 elif p_chan is not None:
@@ -620,21 +679,26 @@ def _solve_body_part_frame_instances(
             if item["explicit_inst"] and item["explicit_kp"]:
                 continue
             pname = item["explicit_inst"] or item["raw_label"]
-            if pname in by_parent:
-                existing_pm = by_parent[pname]["parent_mask"]
-                by_parent[pname]["parent_mask"] = (
+            pkey = (
+                (pname, item["gid"]) if pname in split_by_gid_parents else (pname, None)
+            )
+            if pkey in by_parent:
+                existing_pm = by_parent[pkey]["parent_mask"]
+                by_parent[pkey]["parent_mask"] = (
                     item["mask"]
                     if existing_pm is None
                     else np_mod.maximum(existing_pm, item["mask"])
                 )
-                by_parent[pname]["score"] = item["score"]
+                by_parent[pkey]["score"] = item["score"]
 
-        for idx_p, pname in enumerate(parent_order):
-            bucket = by_parent[pname]
+        for idx_p, pkey in enumerate(parent_order):
+            bucket = by_parent[pkey]
+            pname = str(bucket["parent_name"])
+            heading_key = f"{pname}#{bucket['gid']}" if pkey[1] is not None else pname
             if insect_mode:
                 kps, heading_u = extract_insect_fn(
                     bucket["parts"],
-                    prev_heading_u=prev_headings.get(pname),
+                    prev_heading_u=prev_headings.get(heading_key),
                 )
                 skel_name = "insect_3tagma_5kp"
             else:
@@ -642,11 +706,11 @@ def _solve_body_part_frame_instances(
                     bucket["parts"],
                     instance_mask=bucket["parent_mask"],
                     ear_masks=bucket["ears"] or None,
-                    prev_heading_u=prev_headings.get(pname),
+                    prev_heading_u=prev_headings.get(heading_key),
                 )
                 skel_name = "mouse_calms21_7kp"
             if heading_u is not None:
-                prev_headings[pname] = heading_u
+                prev_headings[heading_key] = heading_u
             if kps:
                 frame_instances.append(
                     PoseInstance(
@@ -826,7 +890,8 @@ def _build_body_part_pose_dataset(
 
     # Detect whether any frame contains insect tagmata ("thorax") to select insect vs mouse geometry.
     observed_part_tokens: set[str] = set()
-    for _fidx, payload, _jpath, _vname in ordered_payloads:
+    for item in ordered_payloads:
+        payload = item[1]
         for shape in payload.get("shapes") or []:
             if not isinstance(shape, Mapping) or is_zone_shape_payload(shape):
                 continue
@@ -839,8 +904,21 @@ def _build_body_part_pose_dataset(
     frames: List[PoseFrame] = []
     prev_headings: Dict[str, Any] = {}
 
-    for fidx, payload, jpath, vname in sorted(
-        ordered_payloads, key=lambda item: item[0]
+    normalized_payloads: List[
+        Tuple[int, int, Mapping[str, Any], Optional[Path], str]
+    ] = []
+    for item in ordered_payloads:
+        if len(item) >= 5:
+            fidx_i, payload_i, jpath_i, vname_i, vid_i = item[:5]
+        else:
+            fidx_i, payload_i, jpath_i, vname_i = item[:4]
+            vid_i = 0
+        normalized_payloads.append(
+            (int(vid_i), int(fidx_i), payload_i, jpath_i, str(vname_i))
+        )
+
+    for vid, fidx, payload, jpath, vname in sorted(
+        normalized_payloads, key=lambda item: (item[0], item[1])
     ):
         shapes = payload.get("shapes")
         if not isinstance(shapes, list) or not shapes:
@@ -918,9 +996,11 @@ def _build_body_part_pose_dataset(
                     ),
                     image_width=w,
                     image_height=h,
-                    video_index=0,
+                    video_index=int(vid),
                     video_name=vname,
-                    source_json_path=str(jpath) if jpath else None,
+                    source_json_path=str(jpath)
+                    if (jpath is not None and jpath.is_file())
+                    else None,
                     source_image_path=str(src_img) if src_img else None,
                 )
             )

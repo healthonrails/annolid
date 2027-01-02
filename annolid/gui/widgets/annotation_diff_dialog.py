@@ -49,8 +49,10 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
 
         self._owns_manager = task_manager is None
         self._task_manager = task_manager or BackgroundTaskManager(self)
+        self._manager_shutdown = False
         self._active_task_id: Optional[str] = None
         self._last_report: Optional[AnnotationDiffReport] = None
+        self._ghost_shape_cache: dict[tuple[str, int, tuple[str, ...]], list[dict]] = {}
         self._closed = False
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -327,6 +329,7 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
         )
         compute_mask_iou = not self.bbox_only_checkbox.isChecked()
 
+        self._ghost_shape_cache.clear()
         self._set_running_state(True)
         self.summary_label.setText("Comparing annotation runs...")
 
@@ -360,11 +363,29 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("Ignored AnnotationDiffDialog error after teardown.")
 
-        def _on_finished(_rec) -> None:
+        def _on_finished(rec) -> None:
+            rec_id = getattr(rec, "task_id", None)
+            if (
+                rec_id is not None
+                and self._active_task_id is not None
+                and rec_id != self._active_task_id
+            ):
+                return
             self._active_task_id = None
             if self._closed:
                 return
+            if getattr(rec, "status", None) == "cancelled":
+                try:
+                    self.summary_label.setText("Diff cancelled.")
+                except RuntimeError:
+                    logger.debug(
+                        "Ignored AnnotationDiffDialog cancel status after teardown."
+                    )
             self._set_running_state(False)
+
+        if self._owns_manager and self._manager_shutdown:
+            self._task_manager = BackgroundTaskManager(self)
+            self._manager_shutdown = False
 
         self._active_task_id = self._task_manager.submit(
             "Annotation Run Diff",
@@ -535,8 +556,18 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
             if raw_labels
             else None
         )
+        cache_key = (run_b, int(frame), tuple(labels or ()))
+        if cache_key in self._ghost_shape_cache:
+            return [dict(s) for s in self._ghost_shape_cache[cache_key]]
+        if self._last_report is not None and str(Path(run_b).expanduser()) == str(
+            self._last_report.run_b
+        ):
+            for row in self._last_report.top_divergent_frames:
+                if int(row.frame) == int(frame) and int(row.shapes_b) == 0:
+                    self._ghost_shape_cache[cache_key] = []
+                    return []
         try:
-            return load_run_frame_shapes(run_b, frame, labels=labels)
+            shapes = load_run_frame_shapes(run_b, frame, labels=labels)
         except Exception:
             logger.debug(
                 "Failed loading Run B ghost overlay shapes for frame %s",
@@ -544,6 +575,8 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
                 exc_info=True,
             )
             return []
+        self._ghost_shape_cache[cache_key] = [dict(s) for s in shapes]
+        return shapes
 
     def _emit_jump_with_optional_ghost(self, frame: int) -> None:
         if self.ghost_overlay_checkbox.isChecked():
@@ -634,6 +667,9 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: QtCore.QEvent) -> None:
         self._closed = False
+        if self._owns_manager and self._manager_shutdown:
+            self._task_manager = BackgroundTaskManager(self)
+            self._manager_shutdown = False
         super().showEvent(event)
 
     def _cleanup_on_close(self) -> None:
@@ -642,8 +678,9 @@ class AnnotationDiffDialog(QtWidgets.QDialog):
         if self._active_task_id:
             self._task_manager.cancel(self._active_task_id)
             self._active_task_id = None
-        if self._owns_manager:
+        if self._owns_manager and not self._manager_shutdown:
             self._task_manager.shutdown(wait_ms=1000)
+            self._manager_shutdown = True
 
     def done(self, result: int) -> None:
         self._cleanup_on_close()

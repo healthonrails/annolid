@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Tuple
 
 from annolid.annotation.pose_schema import PoseSchema
+from annolid.annotation.shape_io import normalize_group_id
 from annolid.utils.body_part_shapes import (
     extract_body_part_label,
     extract_body_part_parent_instance,
@@ -35,13 +36,7 @@ class ShapeIdentity:
 
 
 def _parse_group_id(shape: Mapping[str, Any]) -> Optional[int]:
-    raw_gid = shape.get("group_id")
-    if raw_gid is not None and not isinstance(raw_gid, bool):
-        try:
-            return int(raw_gid)
-        except (TypeError, ValueError):
-            return None
-    return None
+    return normalize_group_id(shape.get("group_id"))
 
 
 def _extract_first_field(
@@ -49,6 +44,10 @@ def _extract_first_field(
     flags: Mapping[str, Any],
     keys: Tuple[str, ...],
 ) -> str:
+    other = shape.get("other_data")
+    if not isinstance(other, Mapping):
+        other = shape.get("otherData")
+    other_map = other if isinstance(other, Mapping) else {}
     for key in keys:
         val = shape.get(key)
         if isinstance(val, str) and val.strip():
@@ -56,6 +55,9 @@ def _extract_first_field(
         fval = flags.get(key)
         if isinstance(fval, str) and fval.strip():
             return fval.strip()
+        oval = other_map.get(key)
+        if isinstance(oval, str) and oval.strip():
+            return oval.strip()
     return ""
 
 

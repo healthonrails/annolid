@@ -17,6 +17,18 @@ def _is_polygon_shape(shape) -> bool:
     return str(getattr(shape, "shape_type", "") or "").lower() == "polygon"
 
 
+def _is_locked_shape(shape) -> bool:
+    if shape is None:
+        return False
+    is_locked = getattr(shape, "is_locked", None)
+    if callable(is_locked):
+        try:
+            return bool(is_locked())
+        except Exception:
+            return False
+    return bool(getattr(shape, "locked", False))
+
+
 def _is_closed_polygon(shape) -> bool:
     if not _is_polygon_shape(shape):
         return False
@@ -174,6 +186,8 @@ def _propagate_shared_vertex_position(shapes, shared_id: str, point) -> None:
         return
     shared_point = QtCore.QPointF(point)
     for shape in shapes or []:
+        if _is_locked_shape(shape):
+            continue
         ids = _ensure_shared_ids(shape)
         for index, vertex_id in enumerate(ids):
             if str(vertex_id or "") == shared_id and index < len(_shape_points(shape)):
@@ -375,7 +389,9 @@ class SharedTopologyRegistry:
             return False
 
         moving_shapes = [
-            shape for shape in list(moving_shapes or []) if shape is not None
+            shape
+            for shape in list(moving_shapes or [])
+            if shape is not None and not _is_locked_shape(shape)
         ]
         if not moving_shapes:
             return False
@@ -398,6 +414,8 @@ class SharedTopologyRegistry:
         moved_point_keys: set[tuple[int, int]] = set()
         for shared_vertex_id in moved_shared_vertex_ids:
             for candidate, candidate_index in self.vertex_occurrences(shared_vertex_id):
+                if _is_locked_shape(candidate):
+                    continue
                 points = _shape_points(candidate)
                 if candidate_index < 0 or candidate_index >= len(points):
                     continue
@@ -427,7 +445,7 @@ class SharedTopologyRegistry:
         return moved
 
     def reshape_edge(self, shape, edge_index: int, delta):
-        if shape is None or not _is_polygon_shape(shape):
+        if shape is None or _is_locked_shape(shape) or not _is_polygon_shape(shape):
             return None
         try:
             normalized_index = int(edge_index)
@@ -451,7 +469,10 @@ class SharedTopologyRegistry:
             return None
         start_point = QtCore.QPointF(points[normalized_index - 1]) + delta_point
         end_point = QtCore.QPointF(points[normalized_index]) + delta_point
+        mutated_occurrences: list[tuple[object, int]] = []
         for candidate, candidate_edge_index in occurrences:
+            if _is_locked_shape(candidate):
+                continue
             ids = _ensure_shared_ids(candidate)
             for vertex_index, vertex_id in enumerate(ids):
                 vertex_key = str(vertex_id or "")
@@ -459,12 +480,13 @@ class SharedTopologyRegistry:
                     _set_point(candidate, vertex_index, start_point)
                 elif vertex_key == end_id:
                     _set_point(candidate, vertex_index, end_point)
+            mutated_occurrences.append((candidate, candidate_edge_index))
         self.rebuild()
         return {
             "edge_id": edge_id,
             "vertex_ids": (start_id, end_id),
             "delta": QtCore.QPointF(delta_point),
-            "occurrences": occurrences,
+            "occurrences": mutated_occurrences,
         }
 
 
@@ -526,7 +548,7 @@ def insert_shared_vertex_on_edge(shape, edge_index: int, point, shapes):
     receives the same inserted vertex and the shared topology is rebuilt after
     the edit.
     """
-    if shape is None or not _is_polygon_shape(shape):
+    if shape is None or _is_locked_shape(shape) or not _is_polygon_shape(shape):
         return None
     points = _shape_points(shape)
     if len(points) < 2:
@@ -542,7 +564,11 @@ def insert_shared_vertex_on_edge(shape, edge_index: int, point, shapes):
     edge_refs: list[tuple[object, int]] = []
     if shared_edge_id:
         for candidate in shapes or []:
-            if candidate is None or not _is_closed_polygon(candidate):
+            if (
+                candidate is None
+                or _is_locked_shape(candidate)
+                or not _is_closed_polygon(candidate)
+            ):
                 continue
             candidate_index = _matching_edge_index(candidate, shared_edge_id)
             if candidate_index is not None:
@@ -571,7 +597,7 @@ def insert_shared_vertex_on_edge(shape, edge_index: int, point, shapes):
 
 def remove_shared_vertex_at(shape, vertex_index: int, shapes):
     """Remove a vertex and propagate the deletion to matching shared vertices."""
-    if shape is None or not _is_polygon_shape(shape):
+    if shape is None or _is_locked_shape(shape) or not _is_polygon_shape(shape):
         return None
     points = _shape_points(shape)
     if not points:
@@ -587,7 +613,11 @@ def remove_shared_vertex_at(shape, vertex_index: int, shapes):
     if shared_vertex_id:
         candidate_refs: list[tuple[object, list[int]]] = []
         for candidate in shapes or []:
-            if candidate is None or not _is_polygon_shape(candidate):
+            if (
+                candidate is None
+                or _is_locked_shape(candidate)
+                or not _is_polygon_shape(candidate)
+            ):
                 continue
             indices = _matching_vertex_indices(candidate, shared_vertex_id)
             if indices:
@@ -634,7 +664,7 @@ def synchronize_shared_vertex(
     within epsilon of another polygon vertex, the two vertices are merged and
     assigned the same shared vertex id.
     """
-    if shape is None:
+    if shape is None or _is_locked_shape(shape):
         return None
     if not _is_polygon_shape(shape):
         return None

@@ -211,6 +211,14 @@ class LabelVisibilityListController(WindowControllerBase):
             )
 
         try:
+            if canvas is not None and hasattr(canvas, "storeShapes"):
+                canvas.storeShapes()
+        except Exception as exc:
+            logger.debug(
+                "Failed recording undo snapshot after visibility toggle: %s", exc
+            )
+
+        try:
             if hasattr(win, "setDirty"):
                 win.setDirty()
         except Exception as exc:

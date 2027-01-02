@@ -144,6 +144,10 @@ def _resample_closed_polygon(
 ) -> np.ndarray:
     count = max(3, int(count or 0))
     pts = _points_to_array(points)
+    if pts.size == 0 or pts.ndim != 2 or pts.shape[1] < 2:
+        return np.zeros((count, 2), dtype=np.float64)
+    finite_mask = np.all(np.isfinite(pts[:, :2]), axis=1)
+    pts = pts[finite_mask, :2]
     if pts.shape[0] == 0:
         return np.zeros((count, 2), dtype=np.float64)
     if pts.shape[0] == 1:
@@ -154,7 +158,7 @@ def _resample_closed_polygon(
     edges = np.diff(closed, axis=0)
     lengths = np.linalg.norm(edges, axis=1)
     perimeter = float(np.sum(lengths))
-    if perimeter <= 1e-12:
+    if not np.isfinite(perimeter) or perimeter <= 1e-12:
         return np.repeat(pts[:1], count, axis=0)
     target = np.linspace(0.0, perimeter, count, endpoint=False)
     cumulative = np.insert(np.cumsum(lengths), 0, 0.0)
@@ -325,18 +329,18 @@ def infer_polygon_shapes_between_pages(
                 result.append(inferred)
             continue
         source_shapes = prev_shapes_for_key or next_shapes_for_key
-        source = source_shapes[0]
-        points = _shape_point_list(source)
-        if len(points) < 3:
-            continue
-        inferred = _clone_polygon_shape(
-            source,
-            points,
-            state="inferred",
-            source_pages=[p for p in (previous_page, next_page) if p is not None],
-            interpolation_ratio=ratio,
-        )
-        result.append(inferred)
+        for source in source_shapes:
+            points = _shape_point_list(source)
+            if len(points) < 3:
+                continue
+            inferred = _clone_polygon_shape(
+                source,
+                points,
+                state="inferred",
+                source_pages=[p for p in (previous_page, next_page) if p is not None],
+                interpolation_ratio=ratio,
+            )
+            result.append(inferred)
     return result
 
 

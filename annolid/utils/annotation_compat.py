@@ -352,11 +352,12 @@ def _rasterize_shape_patch(
     resolved_type = (shape_type or "polygon").lower()
     if resolved_type == "mask" and mask is not None:
         if isinstance(mask, (str, bytes)):
-            mask_arr = img_b64_to_arr(mask).astype(bool)
+            mask_arr = np.asarray(img_b64_to_arr(mask))
         else:
             mask_arr = np.asarray(mask)
-            if mask_arr.ndim > 2:
-                mask_arr = mask_arr[..., 0]
+        if mask_arr.ndim > 2:
+            mask_arr = np.any(mask_arr != 0, axis=-1)
+        else:
             mask_arr = mask_arr.astype(bool)
         if mask_arr.ndim != 2 or mask_arr.size == 0:
             return None
@@ -364,9 +365,17 @@ def _rasterize_shape_patch(
         y0 = 0
         if points:
             xy_pts = _points_to_xy(points)
-            if xy_pts and math.isfinite(xy_pts[0][0]) and math.isfinite(xy_pts[0][1]):
-                x0 = int(round(xy_pts[0][0]))
-                y0 = int(round(xy_pts[0][1]))
+            valid_xy = [
+                (px, py)
+                for px, py in xy_pts[:2]
+                if math.isfinite(px) and math.isfinite(py)
+            ]
+            if len(valid_xy) >= 2:
+                x0 = int(round(min(valid_xy[0][0], valid_xy[1][0])))
+                y0 = int(round(min(valid_xy[0][1], valid_xy[1][1])))
+            elif len(valid_xy) == 1:
+                x0 = int(round(valid_xy[0][0]))
+                y0 = int(round(valid_xy[0][1]))
         mh, mw = mask_arr.shape[:2]
         src_x0 = max(0, -x0)
         src_y0 = max(0, -y0)
@@ -509,16 +518,6 @@ def shapes_to_label(
         if allowed_labels is not None and label not in allowed_labels:
             continue
 
-        group_id = shape.get("group_id")
-        if group_id is None:
-            group_id = id(shape)
-
-        instance_key = (label, group_id)
-        ins_id = instance_to_id.get(instance_key)
-        if ins_id is None:
-            ins_id = len(instance_to_id) + 1
-            instance_to_id[instance_key] = ins_id
-
         cls_id = label_name_to_value.get(label)
         if cls_id is None:
             continue
@@ -531,6 +530,17 @@ def shapes_to_label(
         )
         if rasterized is None:
             continue
+
+        group_id = shape.get("group_id")
+        if group_id is None:
+            group_id = id(shape)
+
+        instance_key = (label, group_id)
+        ins_id = instance_to_id.get(instance_key)
+        if ins_id is None:
+            ins_id = len(instance_to_id) + 1
+            instance_to_id[instance_key] = ins_id
+
         patch_mask, (px0, py0, px1, py1) = rasterized
         cls[py0:py1, px0:px1][patch_mask] = int(cls_id)
         ins[py0:py1, px0:px1][patch_mask] = ins_id
@@ -540,6 +550,13 @@ def shapes_to_label(
 
 def lblsave(filename: str, lbl: np.ndarray) -> None:
     arr = np.asarray(lbl)
+    if arr.size > 0:
+        min_val = int(np.min(arr))
+        max_val = int(np.max(arr))
+        if min_val < 0 or max_val > 255:
+            raise ValueError(
+                f"Label IDs must fit in uint8 [0, 255] for palette PNG export, got [{min_val}, {max_val}]."
+            )
     if arr.dtype != np.uint8:
         arr = arr.astype(np.uint8)
     image = Image.fromarray(arr, mode="P")

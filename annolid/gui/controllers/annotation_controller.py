@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from qtpy import QtCore
 
-from annolid.infrastructure import atomic_write_json
+from annolid.infrastructure import atomic_write_json, load_labelme_json
 
 from ..interfaces.services import IAnnotationService
 from ..services import AnnotationService
@@ -81,11 +81,8 @@ class AnnotationController(QtCore.QObject):
                 self.annotation_error.emit(error_msg)
                 return False
 
-            # Load annotation data
-            with open(file_path, "r", encoding="utf-8") as f:
-                import json
-
-                annotation_data = json.load(f)
+            # Load annotation data (resolving AnnotationStore stubs transparently)
+            annotation_data = load_labelme_json(file_path)
 
             self._current_annotation = annotation_data
             self._current_file_path = file_path

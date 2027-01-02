@@ -77,6 +77,8 @@ _FORMAT_ALIASES = {
     "labelme": "labelme_dir",
     "labelme-dir": "labelme_dir",
     "labelme_dir": "labelme_dir",
+    "labelme-json": "labelme_json",
+    "labelme_json": "labelme_json",
     "tracking-csv": "annolid_tracking_csv",
     "annolid-tracking-csv": "annolid_tracking_csv",
     "annolid_tracking_csv": "annolid_tracking_csv",
@@ -323,7 +325,7 @@ def import_pose_to_labelme(
                     )
                     ext_raw = (
                         video_path
-                        if (video_path and vid == 0)
+                        if (video_path and (not multi_video or vid == 0))
                         else dataset.video_paths.get(vid)
                     )
                     ext_video = Path(ext_raw).expanduser() if ext_raw else None
@@ -366,7 +368,7 @@ def import_pose_to_labelme(
                     else:
                         ext_video = (
                             Path(video_path).expanduser()
-                            if (video_path and vid == 0)
+                            if (video_path and (not multi_video or vid == 0))
                             else (
                                 Path(reader.video_filename(vid)).expanduser()
                                 if reader.video_filename(vid)

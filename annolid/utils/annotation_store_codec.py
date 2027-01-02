@@ -7,10 +7,22 @@ Kept strictly free of optional ML/scientific/GUI dependencies so lean
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from annolid.utils.logger import logger
 
@@ -23,12 +35,42 @@ STORE_SUFFIX = "_annotations.ndjson"
 STUB_VERSION = 1
 
 _FRAME_PATTERN = re.compile(r'"frame"\s*:\s*(-?\d+)')
-_FRAME_FIRST_PATTERN = re.compile(r'^\s*\{\s*"frame"\s*:\s*(-?\d+)')
+_FRAME_FIRST_PATTERN = re.compile(r'^\s*\{\s*"frame"\s*:\s*(-?\d+)(?=\s*[,}])')
 _FRAME_LAST_PATTERN = re.compile(r',\s*"frame"\s*:\s*(-?\d+)\s*\}\s*$')
-_FRAME_FIRST_BYTES_PATTERN = re.compile(rb'^\s*\{\s*"frame"\s*:\s*(-?\d+)')
+_FRAME_FIRST_BYTES_PATTERN = re.compile(rb'^\s*\{\s*"frame"\s*:\s*(-?\d+)(?=\s*[,}])')
 _FRAME_LAST_BYTES_PATTERN = re.compile(rb',\s*"frame"\s*:\s*(-?\d+)\s*\}\s*$')
 
 _ORIGINAL_JSON_LOAD = getattr(json, "_annolid_original_json_load", None) or json.load
+
+
+def _raw_str_ends_with_brace(raw_line: str) -> bool:
+    idx = len(raw_line) - 1
+    while idx >= 0 and raw_line[idx] in " \t\r\n":
+        idx -= 1
+    return idx >= 0 and raw_line[idx] == "}"
+
+
+def _raw_str_starts_with_brace(raw_line: str) -> bool:
+    idx = 0
+    length = len(raw_line)
+    while idx < length and raw_line[idx] in " \t\r\n":
+        idx += 1
+    return idx < length and raw_line[idx] == "{"
+
+
+def _raw_bytes_ends_with_brace(raw_line: bytes) -> bool:
+    idx = len(raw_line) - 1
+    while idx >= 0 and raw_line[idx] in (32, 9, 13, 10):
+        idx -= 1
+    return idx >= 0 and raw_line[idx] == 125
+
+
+def _raw_bytes_starts_with_brace(raw_line: bytes) -> bool:
+    idx = 0
+    length = len(raw_line)
+    while idx < length and raw_line[idx] in (32, 9, 13, 10):
+        idx += 1
+    return idx < length and raw_line[idx] == 123
 
 
 def derive_store_path(
@@ -70,7 +112,7 @@ def frame_number_from_path(frame_path: Union[str, Path]) -> Optional[int]:
     if not parts:
         return None
     candidate = parts[-1]
-    if candidate.isdigit():
+    if candidate.isascii() and candidate.isdigit():
         return int(candidate)
     return None
 
@@ -87,7 +129,7 @@ def discover_manual_seed_frames(folder: Path) -> Set[int]:
         if not stem.startswith(stem_prefix):
             continue
         suffix = stem[len(stem_prefix) :]
-        if len(suffix) != 9 or not suffix.isdigit():
+        if len(suffix) != 9 or not (suffix.isascii() and suffix.isdigit()):
             continue
         if png_path.with_suffix(".json").exists():
             seeds.add(int(suffix))
@@ -96,11 +138,14 @@ def discover_manual_seed_frames(folder: Path) -> Set[int]:
 
 def legacy_frame_for_index(
     record_index: int,
-    manual_seeds: Optional[Set[int]] = None,
+    manual_seeds: Optional[Union[Set[int], Sequence[int]]] = None,
     *,
     manual_seeds_fn: Optional[Callable[[], Set[int]]] = None,
+    sorted_non_negative_seeds: Optional[Sequence[int]] = None,
 ) -> Optional[int]:
-    """Map legacy frameless row index ``N`` onto the Nth non-manual frame."""
+    """Map legacy frameless row index ``N`` onto the Nth non-manual frame in O(log S)."""
+    if isinstance(record_index, bool):
+        return None
     try:
         target_index = int(record_index)
     except (TypeError, ValueError):
@@ -108,22 +153,31 @@ def legacy_frame_for_index(
     if target_index < 0:
         return None
 
-    seeds = (
-        manual_seeds
-        if manual_seeds is not None
-        else (manual_seeds_fn() if manual_seeds_fn is not None else set())
-    )
-    if not seeds:
+    if sorted_non_negative_seeds is not None:
+        sorted_seeds: Sequence[int] = sorted_non_negative_seeds
+    else:
+        seeds = (
+            manual_seeds
+            if manual_seeds is not None
+            else (manual_seeds_fn() if manual_seeds_fn is not None else set())
+        )
+        if not seeds:
+            return target_index
+        sorted_seeds = sorted(int(s) for s in seeds if int(s) >= 0)
+
+    if not sorted_seeds:
         return target_index
 
-    seen = -1
-    frame = -1
-    while seen < target_index:
-        frame += 1
-        if frame in seeds:
-            continue
-        seen += 1
-    return frame
+    # Find smallest k in [0, len(sorted_seeds)] with sorted_seeds[k] - k > target_index.
+    lo = 0
+    hi = len(sorted_seeds)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if sorted_seeds[mid] - mid <= target_index:
+            lo = mid + 1
+        else:
+            hi = mid
+    return target_index + lo
 
 
 def explicit_frame_for_record(record: Any) -> Optional[int]:
@@ -133,6 +187,10 @@ def explicit_frame_for_record(record: Any) -> Optional[int]:
     frame_value = record.get("frame")
     if isinstance(frame_value, bool):
         return None
+    if isinstance(frame_value, float):
+        if not math.isfinite(frame_value) or not frame_value.is_integer():
+            return None
+        return int(frame_value)
     try:
         return int(frame_value)
     except (TypeError, ValueError):
@@ -167,14 +225,14 @@ def frame_number_from_raw_line(raw_line: str) -> Optional[int]:
     """Fast-extract top-level ``frame`` from a text NDJSON line, avoiding JSON parse when possible."""
     head = raw_line[:128]
     match = _FRAME_FIRST_PATTERN.search(head)
-    if match is not None:
+    if match is not None and _raw_str_ends_with_brace(raw_line):
         try:
             return int(match.group(1))
         except (TypeError, ValueError):
             return None
     tail = raw_line[-128:] if len(raw_line) > 128 else raw_line
     match = _FRAME_LAST_PATTERN.search(tail)
-    if match is not None:
+    if match is not None and _raw_str_starts_with_brace(raw_line):
         try:
             return int(match.group(1))
         except (TypeError, ValueError):
@@ -193,14 +251,14 @@ def frame_number_from_raw_bytes(raw_line: bytes) -> Optional[int]:
     """Fast-extract top-level ``frame`` from a binary NDJSON line, avoiding JSON parse when possible."""
     head = raw_line[:128]
     match = _FRAME_FIRST_BYTES_PATTERN.search(head)
-    if match is not None:
+    if match is not None and _raw_bytes_ends_with_brace(raw_line):
         try:
             return int(match.group(1))
         except (TypeError, ValueError):
             return None
     tail = raw_line[-128:] if len(raw_line) > 128 else raw_line
     match = _FRAME_LAST_BYTES_PATTERN.search(tail)
-    if match is not None:
+    if match is not None and _raw_bytes_starts_with_brace(raw_line):
         try:
             return int(match.group(1))
         except (TypeError, ValueError):
@@ -237,24 +295,20 @@ def encode_frame_record(
 ) -> Tuple[Any, Optional[int], Dict[str, Any], bytes]:
     """Validate and encode a single record with ``frame`` positioned first for fast scanning."""
     frame = record.get("frame")
-    if frame is None:
-        raise AnnotationStoreError("Record must include a 'frame' key.")
+    if frame is None or isinstance(frame, bool):
+        raise AnnotationStoreError("Record must include a non-boolean 'frame' key.")
     try:
         frame_key: Any = int(frame)
         offset_frame_key: Optional[int] = int(frame_key)
     except (TypeError, ValueError):
         frame_key = frame
         offset_frame_key = None
-    first_key = next(iter(record), None)
-    if first_key == "frame":
-        serializable_record = record
-    else:
-        serializable_record = {"frame": record["frame"]}
-        for k, v in record.items():
-            if k != "frame":
-                serializable_record[k] = v
+    serializable_record: Dict[str, Any] = {"frame": record["frame"]}
+    for k, v in record.items():
+        if k != "frame":
+            serializable_record[k] = v
     raw_line = serialize_record_line(serializable_record).encode("utf-8") + b"\n"
-    return (frame_key, offset_frame_key, record, raw_line)
+    return (frame_key, offset_frame_key, serializable_record, raw_line)
 
 
 def encode_frame_records(
@@ -265,13 +319,17 @@ def encode_frame_records(
 
 
 def normalize_put_record(frame: int, record: Dict[str, Any]) -> Dict[str, Any]:
-    """Return a shallow copy of ``record`` with a validated integer ``frame`` key."""
+    """Return a shallow copy of ``record`` with a validated integer ``frame`` key placed first."""
+    if isinstance(frame, bool):
+        raise AnnotationStoreError(f"Invalid frame number: {frame!r}")
     try:
         frame_key = int(frame)
     except (TypeError, ValueError) as exc:
         raise AnnotationStoreError(f"Invalid frame number: {frame!r}") from exc
-    payload = dict(record)
-    payload["frame"] = frame_key
+    payload: Dict[str, Any] = {"frame": frame_key}
+    for k, v in record.items():
+        if k != "frame":
+            payload[k] = v
     return payload
 
 
@@ -288,14 +346,18 @@ def normalize_update_records(
     """Validate and normalize a ``{frame: record}`` mapping for ``update_frames``."""
     normalized: Dict[int, Dict[str, Any]] = {}
     for frame, record in updates.items():
-        if frame is None:
-            raise AnnotationStoreError("Frame is required to update a record.")
+        if frame is None or isinstance(frame, bool):
+            raise AnnotationStoreError(
+                "A non-boolean integer frame is required to update a record."
+            )
         try:
             frame_key = int(frame)
         except (TypeError, ValueError) as exc:
             raise AnnotationStoreError(f"Invalid frame number: {frame!r}") from exc
-        replacement = dict(record)
-        replacement["frame"] = frame_key
+        replacement: Dict[str, Any] = {"frame": frame_key}
+        for k, v in record.items():
+            if k != "frame":
+                replacement[k] = v
         normalized[frame_key] = replacement
     return normalized
 
@@ -477,11 +539,8 @@ def read_matched_offsets_from_stream(
     for offset, frame in seeks:
         fh.seek(offset)
         raw_line = fh.readline()
-        try:
-            data = json.loads(raw_line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
+        data = decode_ndjson_frame_record(raw_line, int(frame))
+        if data is None:
             continue
         if record_predicate is not None and not record_predicate(data):
             continue
@@ -562,6 +621,29 @@ def iter_updated_ndjson_lines(
             # Drop older superseded rows for updated frames.
             continue
         yield raw_line if raw_line.endswith("\n") else f"{raw_line}\n"
+
+
+def iter_updated_ndjson_bytes(
+    raw_lines: Iterable[bytes],
+    normalized_updates: Mapping[int, Dict[str, Any]],
+    last_line_for_update: Mapping[int, int],
+) -> Iterable[bytes]:
+    """Binary counterpart to ``iter_updated_ndjson_lines`` preserving untouched raw bytes."""
+    for line_idx, raw_line in enumerate(raw_lines):
+        if not raw_line.strip():
+            yield raw_line if raw_line.endswith(b"\n") else raw_line + b"\n"
+            continue
+        payload_frame = frame_number_from_raw_bytes(raw_line)
+        if payload_frame in normalized_updates:
+            if last_line_for_update[payload_frame] == line_idx:
+                yield (
+                    serialize_record_line(normalized_updates[payload_frame]).encode(
+                        "utf-8"
+                    )
+                    + b"\n"
+                )
+            continue
+        yield raw_line if raw_line.endswith(b"\n") else raw_line + b"\n"
 
 
 def decode_ndjson_frame_record(
@@ -840,6 +922,7 @@ __all__ = [
     "frame_number_from_raw_line",
     "install_labelme_json_store_hook",
     "is_legacy_frameless_raw_bytes",
+    "iter_updated_ndjson_bytes",
     "iter_updated_ndjson_lines",
     "legacy_frame_for_index",
     "load_labelme_json",

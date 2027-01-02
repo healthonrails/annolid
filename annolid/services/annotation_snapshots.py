@@ -164,7 +164,12 @@ def _is_labelme_json_file(path: Path) -> bool:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
-    return isinstance(payload, dict) and isinstance(payload.get("shapes"), list)
+    if not isinstance(payload, dict):
+        return False
+    if isinstance(payload.get("shapes"), list):
+        return True
+    # Also include compact LabelMe AnnotationStore stub files.
+    return isinstance(payload.get("annotation_store"), str) and "frame" in payload
 
 
 def _classify_source_file(
@@ -254,6 +259,14 @@ def _make_backup_copy(target: Path) -> Path:
     return candidate
 
 
+def _preserve_existing_mode(src_target: Path, tmp_path: Path) -> None:
+    try:
+        if src_target.exists():
+            os.chmod(tmp_path, src_target.stat().st_mode & 0o777)
+    except OSError:
+        pass
+
+
 def _write_bytes_atomically(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Optional[Path] = None
@@ -272,6 +285,54 @@ def _write_bytes_atomically(target: Path, data: bytes) -> None:
                 os.fsync(fh.fileno())
             except OSError:
                 logger.debug("fsync unavailable for %s", tmp_path, exc_info=True)
+        _preserve_existing_mode(target, tmp_path)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Failed removing temp file %s", tmp_path, exc_info=True)
+
+
+def _stream_member_atomically(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    target: Path,
+    *,
+    max_bytes: int,
+) -> None:
+    """Stream-extract one zip member to a sibling temp file, fsync, and atomically replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as out_fh:
+            tmp_path = Path(out_fh.name)
+            written = 0
+            with zf.open(info, "r") as stream:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ValueError(
+                            f"Snapshot member {info.filename!r} expanded beyond limit "
+                            f"({written} > {max_bytes} bytes)."
+                        )
+                    out_fh.write(chunk)
+            out_fh.flush()
+            try:
+                os.fsync(out_fh.fileno())
+            except OSError:
+                logger.debug("fsync unavailable for %s", tmp_path, exc_info=True)
+        _preserve_existing_mode(target, tmp_path)
         os.replace(tmp_path, target)
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -291,9 +352,17 @@ def _resolve_safe_destination(dest_root: Path, rel_posix: str) -> Path:
             raise ValueError(
                 f"Refusing to restore through symlink directory: {current}"
             )
+        if current.exists() and not current.is_dir():
+            raise ValueError(
+                f"Restore parent path exists and is not a directory: {current}"
+            )
     target = current / parts[-1]
     if target.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink destination: {target}")
+    if target.exists() and target.is_dir():
+        raise ValueError(
+            f"Refusing to overwrite directory with file restore target: {target}"
+        )
     resolved_target = target.resolve()
     try:
         resolved_target.relative_to(dest_root)
@@ -309,6 +378,34 @@ def _default_archive_path(source_path: Path) -> Path:
     if source_path.is_file():
         return source_path.parent / f"{source_path.stem}_snapshot_{stamp}.zip"
     return source_path / f"{source_path.name}_snapshot_{stamp}.zip"
+
+
+def _stream_file_to_zip_and_hash(
+    abs_path: Path,
+    zf: Optional[zipfile.ZipFile],
+    rel_posix: str,
+) -> Tuple[int, str]:
+    """Stream-read ``abs_path`` in 64 KiB chunks, hashing and optionally writing to ``zf``."""
+    hasher = hashlib.sha256()
+    size = 0
+    if zf is not None:
+        with abs_path.open("rb") as src_fh, zf.open(rel_posix, "w") as dst_fh:
+            while True:
+                chunk = src_fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                dst_fh.write(chunk)
+                size += len(chunk)
+    else:
+        with abs_path.open("rb") as src_fh:
+            while True:
+                chunk = src_fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                size += len(chunk)
+    return size, hasher.hexdigest()
 
 
 def create_annotation_snapshot(
@@ -340,63 +437,54 @@ def create_annotation_snapshot(
     )
     created_at = _utc_timestamp_iso()
     entries: List[SnapshotFileEntry] = []
-    payloads: List[Tuple[str, bytes]] = []
     ndjson_count = 0
     json_count = 0
     manifest_count = 0
     total_bytes = 0
     cancelled = False
     total_files = len(discovered)
-
-    for idx, (abs_path, rel_posix, kind) in enumerate(discovered, start=1):
-        if cancel_check is not None and cancel_check():
-            cancelled = True
-            break
-        if progress_cb is not None and (
-            idx == 1 or idx % 25 == 0 or idx == total_files
-        ):
-            pct = 10 + int((idx / max(1, total_files)) * (85 if dry_run else 50))
-            progress_cb(pct, f"Hashing {rel_posix} ({idx}/{total_files})...")
-        if kind == "ndjson":
-            AnnotationStore.flush_active_buffers(abs_path)
-            ndjson_count += 1
-        elif kind == "labelme_json":
-            json_count += 1
-        elif kind == "manifest":
-            manifest_count += 1
-
-        raw = abs_path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        size = len(raw)
-        total_bytes += size
-        entries.append(
-            SnapshotFileEntry(
-                path=rel_posix,
-                kind=kind,
-                size_bytes=size,
-                sha256=digest,
-            )
-        )
-        if not dry_run:
-            payloads.append((rel_posix, raw))
-
     archive_bytes = 0
-    if not dry_run and not cancelled:
+
+    def _process_all(zf: Optional[zipfile.ZipFile]) -> None:
+        nonlocal ndjson_count, json_count, manifest_count, total_bytes, cancelled
+        for idx, (abs_path, rel_posix, kind) in enumerate(discovered, start=1):
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                break
+            if progress_cb is not None and (
+                idx == 1 or idx % 25 == 0 or idx == total_files
+            ):
+                pct = 10 + int((idx / max(1, total_files)) * 85)
+                verb = "Hashing" if dry_run else "Archiving"
+                progress_cb(pct, f"{verb} {rel_posix} ({idx}/{total_files})...")
+            if kind == "ndjson":
+                # Flush active buffers BEFORE acquiring the store write lock.
+                AnnotationStore.flush_active_buffers(abs_path)
+                store = AnnotationStore(abs_path)
+                with store._store_write_lock():
+                    size, digest = _stream_file_to_zip_and_hash(abs_path, zf, rel_posix)
+                ndjson_count += 1
+            else:
+                size, digest = _stream_file_to_zip_and_hash(abs_path, zf, rel_posix)
+                if kind == "labelme_json":
+                    json_count += 1
+                elif kind == "manifest":
+                    manifest_count += 1
+
+            total_bytes += size
+            entries.append(
+                SnapshotFileEntry(
+                    path=rel_posix,
+                    kind=kind,
+                    size_bytes=size,
+                    sha256=digest,
+                )
+            )
+
+    if dry_run:
+        _process_all(None)
+    else:
         archive_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_payload = {
-            "schema_version": SNAPSHOT_SCHEMA_VERSION,
-            "created_at_utc": created_at,
-            "source_name": source_path.name,
-            "file_count": len(entries),
-            "ndjson_count": ndjson_count,
-            "json_count": json_count,
-            "manifest_count": manifest_count,
-            "total_bytes": total_bytes,
-            "files": [entry.to_dict() for entry in entries],
-        }
-        manifest_bytes = json.dumps(manifest_payload, indent=2, sort_keys=False).encode(
-            "utf-8"
-        )
         tmp_path: Optional[Path] = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -412,20 +500,30 @@ def create_annotation_snapshot(
                 mode="w",
                 compression=zipfile.ZIP_DEFLATED,
             ) as zf:
-                zf.writestr(SNAPSHOT_MANIFEST_NAME, manifest_bytes)
-                for idx, (rel_posix, raw) in enumerate(payloads, start=1):
-                    if cancel_check is not None and cancel_check():
-                        cancelled = True
-                        break
-                    if progress_cb is not None and (
-                        idx == 1 or idx % 25 == 0 or idx == len(payloads)
-                    ):
-                        pct = 60 + int((idx / max(1, len(payloads))) * 35)
-                        progress_cb(
-                            pct, f"Archiving {rel_posix} ({idx}/{len(payloads)})..."
-                        )
-                    zf.writestr(rel_posix, raw)
+                _process_all(zf)
+                if not cancelled:
+                    manifest_payload = {
+                        "schema_version": SNAPSHOT_SCHEMA_VERSION,
+                        "created_at_utc": created_at,
+                        "source_name": source_path.name,
+                        "file_count": len(entries),
+                        "ndjson_count": ndjson_count,
+                        "json_count": json_count,
+                        "manifest_count": manifest_count,
+                        "total_bytes": total_bytes,
+                        "files": [entry.to_dict() for entry in entries],
+                    }
+                    manifest_bytes = json.dumps(
+                        manifest_payload, indent=2, sort_keys=False
+                    ).encode("utf-8")
+                    zf.writestr(SNAPSHOT_MANIFEST_NAME, manifest_bytes)
             if not cancelled:
+                try:
+                    with tmp_path.open("rb+") as sync_fh:
+                        os.fsync(sync_fh.fileno())
+                except OSError:
+                    logger.debug("fsync unavailable for %s", tmp_path, exc_info=True)
+                _preserve_existing_mode(archive_path, tmp_path)
                 os.replace(tmp_path, archive_path)
                 archive_bytes = int(archive_path.stat().st_size)
         finally:
@@ -461,7 +559,7 @@ def _read_bounded_member(
     *,
     max_bytes: int,
 ) -> bytes:
-    if info.file_size > max_bytes:
+    if max_bytes < 0 or info.file_size > max_bytes:
         raise ValueError(
             f"Snapshot member {info.filename!r} exceeds size limit "
             f"({info.file_size} > {max_bytes} bytes)."
@@ -481,6 +579,37 @@ def _read_bounded_member(
                 )
             chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _verify_bounded_member_stream(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int,
+    compute_sha256: bool,
+) -> Tuple[int, str]:
+    """Stream-verify member size and optional SHA-256 without buffering full file in RAM."""
+    if max_bytes < 0 or info.file_size > max_bytes:
+        raise ValueError(
+            f"Snapshot member {info.filename!r} exceeds size limit "
+            f"({info.file_size} > {max_bytes} bytes)."
+        )
+    hasher = hashlib.sha256() if compute_sha256 else None
+    read_total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > max_bytes:
+                raise ValueError(
+                    f"Snapshot member {info.filename!r} expanded beyond limit "
+                    f"({read_total} > {max_bytes} bytes)."
+                )
+            if hasher is not None:
+                hasher.update(chunk)
+    return read_total, (hasher.hexdigest() if hasher is not None else "")
 
 
 def restore_annotation_snapshot(
@@ -508,8 +637,12 @@ def restore_annotation_snapshot(
     if progress_cb is not None:
         progress_cb(5, "Verifying archive structure and checksums...")
 
-    verified_payloads: List[Tuple[str, Path, bytes]] = []
+    verified_entries: List[Tuple[str, Path, zipfile.ZipInfo, int]] = []
+    backups_created: List[str] = []
+    restored_paths: List[str] = []
+    skipped_paths: List[str] = []
     cancelled = False
+
     with zipfile.ZipFile(src_archive, mode="r") as zf:
         infos_by_name: Dict[str, zipfile.ZipInfo] = {}
         for info in zf.infolist():
@@ -534,9 +667,8 @@ def restore_annotation_snapshot(
             raise ValueError(
                 f"Snapshot archive is missing required {SNAPSHOT_MANIFEST_NAME}."
             )
-        manifest_raw = _read_bounded_member(
-            zf, manifest_info, max_bytes=16 * 1024 * 1024
-        )
+        manifest_limit = min(16 * 1024 * 1024, max_member_bytes, max_total_bytes)
+        manifest_raw = _read_bounded_member(zf, manifest_info, max_bytes=manifest_limit)
         try:
             manifest = json.loads(manifest_raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -550,8 +682,12 @@ def restore_annotation_snapshot(
 
         manifest_files = manifest["files"]
         total_manifest = len(manifest_files)
-        cumulative_bytes = 0
+        cumulative_bytes = len(manifest_raw)
         seen_manifest_paths: set[str] = set()
+        seen_casefold_paths: set[str] = set()
+        seen_parent_dirs: set[str] = set()
+
+        # Pass 1: validate structure, path collisions, size caps, and SHA-256 by streaming.
         for idx, entry in enumerate(manifest_files, start=1):
             if cancel_check is not None and cancel_check():
                 cancelled = True
@@ -565,15 +701,40 @@ def restore_annotation_snapshot(
                 )
             if rel_posix in seen_manifest_paths:
                 raise ValueError(f"Duplicate manifest entry: {rel_posix!r}")
+            folded = rel_posix.casefold()
+            if folded in seen_casefold_paths:
+                raise ValueError(
+                    f"Case-colliding snapshot manifest entry: {rel_posix!r}"
+                )
+            parts = PurePosixPath(rel_posix).parts
+            for depth in range(1, len(parts)):
+                parent_rel = "/".join(parts[:depth]).casefold()
+                if parent_rel in seen_casefold_paths:
+                    raise ValueError(
+                        f"Snapshot path collision between file and directory: {rel_posix!r}"
+                    )
+                seen_parent_dirs.add(parent_rel)
+            if folded in seen_parent_dirs:
+                raise ValueError(
+                    f"Snapshot path collision between directory and file: {rel_posix!r}"
+                )
             seen_manifest_paths.add(rel_posix)
+            seen_casefold_paths.add(folded)
 
             member_info = infos_by_name.get(rel_posix)
             if member_info is None:
                 raise ValueError(
                     f"Snapshot archive is missing manifest file: {rel_posix!r}"
                 )
-            raw = _read_bounded_member(zf, member_info, max_bytes=max_member_bytes)
-            cumulative_bytes += len(raw)
+            remaining_budget = max(0, max_total_bytes - cumulative_bytes)
+            effective_limit = min(max_member_bytes, remaining_budget)
+            actual_size, actual_sha = _verify_bounded_member_stream(
+                zf,
+                member_info,
+                max_bytes=effective_limit,
+                compute_sha256=verify_checksums,
+            )
+            cumulative_bytes += actual_size
             if cumulative_bytes > max_total_bytes:
                 raise ValueError(
                     f"Snapshot total extracted size exceeds limit "
@@ -582,58 +743,77 @@ def restore_annotation_snapshot(
             if verify_checksums:
                 expected_sha = str(entry.get("sha256") or "").strip().lower()
                 expected_size = entry.get("size_bytes")
-                actual_sha = hashlib.sha256(raw).hexdigest()
                 if not expected_sha or actual_sha != expected_sha:
                     raise ValueError(
                         f"Checksum mismatch for {rel_posix!r}: "
                         f"expected {expected_sha or '<missing>'}, got {actual_sha}."
                     )
-                if expected_size is not None and int(expected_size) != len(raw):
+                if expected_size is not None and int(expected_size) != actual_size:
                     raise ValueError(
                         f"Size mismatch for {rel_posix!r}: "
-                        f"expected {expected_size}, got {len(raw)} bytes."
+                        f"expected {expected_size}, got {actual_size} bytes."
                     )
 
             target_path = _resolve_safe_destination(dest_root, rel_posix)
-            verified_payloads.append((rel_posix, target_path, raw))
+            verified_entries.append((rel_posix, target_path, member_info, actual_size))
             if progress_cb is not None and (
                 idx == 1 or idx % 25 == 0 or idx == total_manifest
             ):
                 pct = 10 + int((idx / max(1, total_manifest)) * 45)
                 progress_cb(pct, f"Verified {rel_posix} ({idx}/{total_manifest})...")
 
-    backups_created: List[str] = []
-    restored_paths: List[str] = []
-    skipped_paths: List[str] = []
+        if not dry_run and not cancelled:
+            dest_root.mkdir(parents=True, exist_ok=True)
 
-    if not dry_run and not cancelled:
-        dest_root.mkdir(parents=True, exist_ok=True)
-
-    if not cancelled:
-        total_verified = len(verified_payloads)
-        for idx, (rel_posix, target_path, raw) in enumerate(verified_payloads, start=1):
-            if cancel_check is not None and cancel_check():
-                cancelled = True
-                break
-            exists = target_path.exists()
-            if exists and not overwrite:
-                skipped_paths.append(rel_posix)
-                continue
-            if dry_run:
-                restored_paths.append(rel_posix)
-                continue
-            if exists and backup:
-                backup_path = _make_backup_copy(target_path)
-                backups_created.append(str(backup_path))
-            _write_bytes_atomically(target_path, raw)
-            if target_path.name.endswith(STORE_SUFFIX):
-                AnnotationStore.invalidate_cache(target_path)
-            restored_paths.append(rel_posix)
-            if progress_cb is not None and (
-                idx == 1 or idx % 25 == 0 or idx == total_verified
+        # Pass 2: stream-restore each verified file atomically.
+        if not cancelled:
+            total_verified = len(verified_entries)
+            for idx, (rel_posix, target_path, member_info, expected_len) in enumerate(
+                verified_entries, start=1
             ):
-                pct = 55 + int((idx / max(1, total_verified)) * 40)
-                progress_cb(pct, f"Restoring {rel_posix} ({idx}/{total_verified})...")
+                if cancel_check is not None and cancel_check():
+                    cancelled = True
+                    break
+                exists = target_path.exists()
+                if exists and not overwrite:
+                    skipped_paths.append(rel_posix)
+                    continue
+                if dry_run:
+                    restored_paths.append(rel_posix)
+                    continue
+                if target_path.name.endswith(STORE_SUFFIX):
+                    # Flush active write buffers BEFORE acquiring the store write lock.
+                    AnnotationStore.flush_active_buffers(target_path)
+                    store = AnnotationStore(target_path)
+                    with store._store_write_lock():
+                        if target_path.exists() and backup:
+                            backup_path = _make_backup_copy(target_path)
+                            backups_created.append(str(backup_path))
+                        _stream_member_atomically(
+                            zf,
+                            member_info,
+                            target_path,
+                            max_bytes=max(expected_len, 1),
+                        )
+                        AnnotationStore.invalidate_cache(target_path)
+                else:
+                    if exists and backup:
+                        backup_path = _make_backup_copy(target_path)
+                        backups_created.append(str(backup_path))
+                    _stream_member_atomically(
+                        zf,
+                        member_info,
+                        target_path,
+                        max_bytes=max(expected_len, 1),
+                    )
+                restored_paths.append(rel_posix)
+                if progress_cb is not None and (
+                    idx == 1 or idx % 25 == 0 or idx == total_verified
+                ):
+                    pct = 55 + int((idx / max(1, total_verified)) * 40)
+                    progress_cb(
+                        pct, f"Restoring {rel_posix} ({idx}/{total_verified})..."
+                    )
 
     if progress_cb is not None and not cancelled:
         progress_cb(
@@ -648,7 +828,7 @@ def restore_annotation_snapshot(
         dry_run=bool(dry_run),
         overwrite=bool(overwrite),
         verified_checksums=bool(verify_checksums),
-        file_count=len(verified_payloads),
+        file_count=len(verified_entries),
         files_restored=len(restored_paths),
         files_skipped=len(skipped_paths),
         backups_created=backups_created,

@@ -139,8 +139,7 @@ class ShapeCreationController(WindowControllerBase):
                     )
                     win.addLabel(shape)
                 if (
-                    editor is win.canvas
-                    and hasattr(win.canvas, "isNegativeFrame")
+                    hasattr(win.canvas, "isNegativeFrame")
                     and win.canvas.isNegativeFrame()
                 ):
                     if any(
@@ -155,8 +154,10 @@ class ShapeCreationController(WindowControllerBase):
                         for s in shapes
                     ):
                         win.canvas.setNegativeFrame(False)
-                if editor is win.canvas and getattr(win.canvas, "shapesBackups", None):
+                if getattr(win.canvas, "shapesBackups", None):
                     win.canvas.shapesBackups[-1] = [s.copy() for s in win.canvas.shapes]
+                elif editor is not win.canvas and hasattr(win.canvas, "storeShapes"):
+                    win.canvas.storeShapes()
                 win.actions.editMode.setEnabled(True)
                 win.actions.undoLastPoint.setEnabled(False)
                 win.actions.undo.setEnabled(True)
@@ -164,9 +165,12 @@ class ShapeCreationController(WindowControllerBase):
             else:
                 editor.undoLastLine()
                 if (
-                    editor is win.canvas
-                    and hasattr(win.canvas, "shapesBackups")
+                    hasattr(win.canvas, "shapesBackups")
                     and win.canvas.shapesBackups
+                    and (
+                        editor is win.canvas
+                        or len(win.canvas.shapesBackups[-1]) > len(win.canvas.shapes)
+                    )
                 ):
                     win.canvas.shapesBackups.pop()
 
@@ -203,14 +207,12 @@ class ShapeCreationController(WindowControllerBase):
                 preselected_polygons=preselected_polygons,
             )
             win.addLabel(shape)
-        if (
-            editor is canvas
-            and hasattr(canvas, "isNegativeFrame")
-            and canvas.isNegativeFrame()
-        ):
+        if hasattr(canvas, "isNegativeFrame") and canvas.isNegativeFrame():
             canvas.setNegativeFrame(False)
-        if editor is canvas and getattr(canvas, "shapesBackups", None):
+        if getattr(canvas, "shapesBackups", None):
             canvas.shapesBackups[-1] = [s.copy() for s in canvas.shapes]
+        elif editor is not canvas and hasattr(canvas, "storeShapes"):
+            canvas.storeShapes()
         win.actions.editMode.setEnabled(True)
         win.actions.undoLastPoint.setEnabled(False)
         win.actions.undo.setEnabled(True)

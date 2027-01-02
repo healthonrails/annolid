@@ -15,6 +15,7 @@ from annolid.gui.controllers.label_visibility_list_controller import (
 from annolid.gui.shape import Shape
 from annolid.gui.window_base import AnnolidLabelListItem
 from annolid.utils.logger import logger
+from annolid.utils.zone_shapes import is_zone_shape_payload
 
 
 def _label_visibility_list_controller_for(
@@ -461,7 +462,10 @@ class LabelPanelMixin:
             return
 
         raw_flags = dict(shape.flags or {})
+        was_zone = is_zone_shape_payload(shape)
         bool_flags = {k: v for k, v in raw_flags.items() if isinstance(v, bool)}
+        if was_zone:
+            bool_flags.setdefault("zone", True)
         non_bool_meta = {k: v for k, v in raw_flags.items() if not isinstance(v, bool)}
         text, flags, group_id, description = self.labelDialog.popUp(
             text=str(shape.label),
@@ -499,6 +503,9 @@ class LabelPanelMixin:
                 merged_flags[key] = value
             else:
                 merged_flags.setdefault(key, value)
+        if not is_zone and isinstance(getattr(shape, "other_data", None), dict):
+            for key in zone_meta_keys | {"zone"}:
+                shape.other_data.pop(key, None)
 
         shape.label = text
         shape.flags = merged_flags

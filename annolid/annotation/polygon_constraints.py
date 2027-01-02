@@ -170,6 +170,10 @@ def _replace_shape_points(shape: object, polygon: Polygon) -> None:
     shape.points = new_points
     if hasattr(shape, "point_labels"):
         shape.point_labels = [1] * len(new_points)
+    if hasattr(shape, "shared_vertex_ids"):
+        shape.shared_vertex_ids = [""] * len(new_points)
+    if hasattr(shape, "shared_edge_ids"):
+        shape.shared_edge_ids = [""] * len(new_points)
     if hasattr(shape, "point_shared_ids"):
         shape.point_shared_ids = [None] * len(new_points)
 
@@ -247,27 +251,45 @@ def resolve_polygon_shape_conflicts(
         key=lambda index: (-normalized_priorities[index], index),
     )
     part_indices = [idx for idx in range(len(shape_list)) if is_part_flags[idx]]
+    part_scopes: dict[int, tuple[str, str]] = {}
+    for idx in part_indices:
+        p_shape = shape_list[idx]
+        p_hint = extract_body_part_parent_instance(p_shape)
+        p_gid = getattr(p_shape, "group_id", None)
+        p_gid_key = (
+            "" if p_gid is None or isinstance(p_gid, bool) else str(p_gid).strip()
+        )
+        part_scopes[idx] = (p_hint, p_gid_key)
+
     containment_depth: dict[int, int] = {idx: 0 for idx in part_indices}
     if len(part_indices) >= 2:
-        part_geoms: dict[int, tuple[Polygon, float]] = {}
+        part_geoms_by_scope: dict[
+            tuple[str, str], dict[int, tuple[Polygon, float]]
+        ] = {}
         for idx in part_indices:
             poly, _is_poly, _rep = _polygon_from_shape(shape_list[idx])
             if poly is not None and poly.area > 0:
-                part_geoms[idx] = (poly, float(poly.area))
-        for idx_a, (poly_a, area_a) in part_geoms.items():
-            ax0, ay0, ax1, ay1 = poly_a.bounds
-            depth = 0
-            for idx_b, (poly_b, area_b) in part_geoms.items():
-                if idx_a == idx_b or area_a >= 0.85 * area_b:
-                    continue
-                if normalized_priorities[idx_b] > normalized_priorities[idx_a]:
-                    continue
-                bx0, by0, bx1, by1 = poly_b.bounds
-                if ax1 < bx0 or ax0 > bx1 or ay1 < by0 or ay0 > by1:
-                    continue
-                if float(poly_a.intersection(poly_b).area) >= 0.80 * area_a:
-                    depth += 1
-            containment_depth[idx_a] = depth
+                part_geoms_by_scope.setdefault(part_scopes[idx], {})[idx] = (
+                    poly,
+                    float(poly.area),
+                )
+        for scoped_geoms in part_geoms_by_scope.values():
+            if len(scoped_geoms) < 2:
+                continue
+            for idx_a, (poly_a, area_a) in scoped_geoms.items():
+                ax0, ay0, ax1, ay1 = poly_a.bounds
+                depth = 0
+                for idx_b, (poly_b, area_b) in scoped_geoms.items():
+                    if idx_a == idx_b or area_a >= 0.85 * area_b:
+                        continue
+                    if normalized_priorities[idx_b] > normalized_priorities[idx_a]:
+                        continue
+                    bx0, by0, bx1, by1 = poly_b.bounds
+                    if ax1 < bx0 or ax0 > bx1 or ay1 < by0 or ay0 > by1:
+                        continue
+                    if float(poly_a.intersection(poly_b).area) >= 0.80 * area_a:
+                        depth += 1
+                containment_depth[idx_a] = depth
 
     part_order = sorted(
         part_indices,
@@ -280,7 +302,9 @@ def resolve_polygon_shape_conflicts(
 
     accepted_by_index: dict[int, object] = {}
     accepted_polygons: list[tuple[Polygon, tuple[float, float, float, float]]] = []
+    parent_by_name_gid: dict[tuple[str, str], Polygon] = {}
     parent_by_name: dict[str, Polygon] = {}
+    parent_name_counts: dict[str, int] = {}
     parent_by_gid: dict[str, Polygon] = {}
     neighbor_margin = max(clearance * 8.0, 1.0)
     adjusted: list[int] = []
@@ -347,14 +371,18 @@ def resolve_polygon_shape_conflicts(
         accepted_by_index[index] = shape
         accepted_polygons.append((resolved, resolved.bounds))
         pname, pgid = _parent_keys_for_shape(shape)
-        if pname and pname not in parent_by_name:
-            parent_by_name[pname] = resolved
+        if pname and pgid and (pname, pgid) not in parent_by_name_gid:
+            parent_by_name_gid[(pname, pgid)] = resolved
+        if pname:
+            parent_name_counts[pname] = parent_name_counts.get(pname, 0) + 1
+            if pname not in parent_by_name:
+                parent_by_name[pname] = resolved
         if pgid and pgid not in parent_by_gid:
             parent_by_gid[pgid] = resolved
 
     if part_order:
         sibling_accepted: dict[
-            str, list[tuple[Polygon, tuple[float, float, float, float]]]
+            tuple[str, str], list[tuple[Polygon, tuple[float, float, float, float]]]
         ] = {}
         for index in part_order:
             shape = shape_list[index]
@@ -367,18 +395,25 @@ def resolve_polygon_shape_conflicts(
                 continue
 
             resolved = polygon
-            parent_hint = extract_body_part_parent_instance(shape)
-            gid = getattr(shape, "group_id", None)
-            gid_key = "" if gid is None or isinstance(gid, bool) else str(gid).strip()
-            parent_poly = (
-                parent_by_name.get(parent_hint)
-                if parent_hint
-                else (parent_by_gid.get(gid_key) if gid_key else None)
-            )
+            parent_hint, gid_key = part_scopes[index]
+            parent_poly: Polygon | None = None
+            if parent_hint and gid_key:
+                parent_poly = parent_by_name_gid.get((parent_hint, gid_key))
             if parent_poly is None and gid_key:
                 parent_poly = parent_by_gid.get(gid_key)
+            if parent_poly is None and parent_hint:
+                # Only fall back to name-only matching when unambiguous.
+                if parent_name_counts.get(parent_hint, 0) == 1:
+                    parent_poly = parent_by_name.get(parent_hint)
 
-            scope_key = parent_hint or (f"gid:{gid_key}" if gid_key else "__parts__")
+            if parent_hint and gid_key:
+                scope_key = (parent_hint, gid_key)
+            elif parent_hint:
+                scope_key = (parent_hint, "")
+            elif gid_key:
+                scope_key = ("", gid_key)
+            else:
+                scope_key = ("__parts__", "")
             if parent_poly is not None and not parent_poly.covers(resolved):
                 clipped = _largest_polygon(
                     make_valid(resolved.intersection(parent_poly))

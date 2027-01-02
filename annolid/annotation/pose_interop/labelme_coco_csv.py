@@ -442,37 +442,13 @@ def read_pose_from_tracking_csv(
         tid_prefix="track",
     )
 
-    by_frame: Dict[int, Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
-    slot_priority: Dict[
-        Tuple[int, Tuple[str, Optional[int]], str], Tuple[bool, float]
-    ] = {}
-
-    # Track whether a given (frame, instance_name) has multiple distinct non-None track IDs
-    # so same-class multi-animal tracks (e.g. "mouse" tid=1 & tid=2) stay separated while
-    # single-animal rows with mixed tid/None still merge cleanly.
-    tids_per_frame_inst: Dict[Tuple[int, str], set[int]] = {}
+    resolved_rows: List[Tuple[Dict[str, Any], str, str]] = []
+    tids_by_inst: Dict[str, set[int]] = {}
+    tids_by_inst_kp: Dict[Tuple[str, str], set[int]] = {}
+    kps_by_inst_tid: Dict[Tuple[str, int], set[str]] = {}
     for idx, r in enumerate(filtered_rows):
-        fidx = r["frame_index"]
         raw_name = r["raw_name"]
         tid = r["tid"]
-        if tid is None:
-            continue
-        if idx in explicit_pairs:
-            cand_inst = explicit_pairs[idx][0]
-        elif raw_name in known_parents:
-            cand_inst = raw_name
-        else:
-            cand_inst = entity_plan.get(
-                (raw_name, tid),
-                (f"track_{tid}", raw_name),
-            )[0]
-        tids_per_frame_inst.setdefault((fidx, cand_inst), set()).add(int(tid))
-
-    for idx, r in enumerate(filtered_rows):
-        fidx = r["frame_index"]
-        raw_name = r["raw_name"]
-        tid = r["tid"]
-
         if idx in explicit_pairs:
             inst_name, kp_name = explicit_pairs[idx]
         elif raw_name in known_parents:
@@ -483,11 +459,43 @@ def read_pose_from_tracking_csv(
                 (raw_name, tid),
                 (f"track_{tid}" if tid is not None else default_instance, raw_name),
             )
+        if tid is not None:
+            tid_int = int(tid)
+            tids_by_inst.setdefault(inst_name, set()).add(tid_int)
+            tids_by_inst_kp.setdefault((inst_name, kp_name), set()).add(tid_int)
+            kps_by_inst_tid.setdefault((inst_name, tid_int), set()).add(kp_name)
+        resolved_rows.append((r, inst_name, kp_name))
 
-        multi_tid = len(tids_per_frame_inst.get((fidx, inst_name), ())) > 1
+    # An instance name represents multiple same-class tracks when the same
+    # (instance_name, kp_name) repeats across distinct track IDs, or when at
+    # least two distinct track IDs each carry multiple keypoints for it.
+    # Single-animal disjoint body-part masks stay merged into one animal.
+    colliding_inst_names: set[str] = {
+        inst for (inst, _kp), tids in tids_by_inst_kp.items() if len(tids) > 1
+    }
+    multi_kp_tids_by_inst: Dict[str, int] = {}
+    for (inst, _tid), kps in kps_by_inst_tid.items():
+        if len(kps) > 1:
+            multi_kp_tids_by_inst[inst] = multi_kp_tids_by_inst.get(inst, 0) + 1
+    for inst, cnt in multi_kp_tids_by_inst.items():
+        if cnt > 1:
+            colliding_inst_names.add(inst)
+
+    by_frame: Dict[int, Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
+    slot_priority: Dict[
+        Tuple[int, Tuple[str, Optional[int]], str], Tuple[bool, float]
+    ] = {}
+
+    for r, inst_name, kp_name in resolved_rows:
+        fidx = r["frame_index"]
+        tid = r["tid"]
+
+        keep_tid = inst_name in colliding_inst_names
+        merged_part_tids = not keep_tid and len(tids_by_inst.get(inst_name, set())) > 1
+        effective_tid = None if merged_part_tids else tid
         inst_key: Tuple[str, Optional[int]] = (
             (inst_name, int(tid) if tid is not None else None)
-            if multi_tid
+            if keep_tid
             else (inst_name, None)
         )
         frame_map = by_frame.setdefault(fidx, {})
@@ -496,12 +504,12 @@ def read_pose_from_tracking_csv(
             inst_obj = PoseInstance(
                 instance_name=inst_name,
                 keypoints={},
-                track_id=tid,
+                track_id=effective_tid,
                 is_predicted=True,
             )
             frame_map[inst_key] = inst_obj
-        elif inst_obj.track_id is None and tid is not None:
-            inst_obj.track_id = tid
+        elif inst_obj.track_id is None and effective_tid is not None:
+            inst_obj.track_id = effective_tid
 
         slot = (fidx, inst_key, kp_name)
         new_is_pt = bool(r["is_point_row"] is True)
@@ -556,7 +564,12 @@ def read_pose_from_tracking_csv(
         },
     )
     dataset.keypoints = dataset.resolved_keypoints()
-    dataset.instances = dataset.resolved_instances()
+    slots, slot_map = dataset.resolve_instance_slots()
+    for frame in dataset.frames:
+        for inst in frame.instances:
+            if id(inst) in slot_map:
+                inst.instance_name = slot_map[id(inst)]
+    dataset.instances = slots
     dataset.multi_animal = dataset.is_multi_animal()
     return dataset
 
@@ -569,14 +582,14 @@ def read_pose_from_coco_json(coco_path: str | Path) -> PoseDataset:
         raise ValueError(f"Invalid COCO JSON payload: {path}")
 
     images = {
-        int(img["id"]): img
+        int(float(img["id"])): img
         for img in (payload.get("images") or [])
-        if isinstance(img, dict) and "id" in img
+        if isinstance(img, dict) and is_finite_number(img.get("id"))
     }
     categories = {
-        int(cat["id"]): cat
+        int(float(cat["id"])): cat
         for cat in (payload.get("categories") or [])
-        if isinstance(cat, dict) and "id" in cat
+        if isinstance(cat, dict) and is_finite_number(cat.get("id"))
     }
 
     all_kp_names: List[str] = []
@@ -599,27 +612,37 @@ def read_pose_from_coco_json(coco_path: str | Path) -> PoseDataset:
 
     anns_by_img: Dict[int, List[Dict[str, Any]]] = {}
     for ann in payload.get("annotations") or []:
-        if not isinstance(ann, dict) or "image_id" not in ann:
+        if not isinstance(ann, dict) or not is_finite_number(ann.get("image_id")):
             continue
-        anns_by_img.setdefault(int(ann["image_id"]), []).append(ann)
+        anns_by_img.setdefault(int(float(ann["image_id"])), []).append(ann)
 
     frames: List[PoseFrame] = []
     img_ids = sorted(set(images.keys()) | set(anns_by_img.keys()))
     for order_idx, img_id in enumerate(img_ids):
         img_meta = images.get(img_id, {})
         file_name = str(img_meta.get("file_name") or "")
-        frame_idx = (
-            _extract_frame_index_from_stem(Path(file_name).stem) if file_name else None
-        )
+        explicit_fidx = img_meta.get("frame_index")
+        if is_finite_number(explicit_fidx):
+            frame_idx: Optional[int] = int(float(explicit_fidx))
+        else:
+            frame_idx = (
+                _extract_frame_index_from_stem(Path(file_name).stem)
+                if file_name
+                else None
+            )
         if frame_idx is None:
             frame_idx = int(img_id)
+
+        explicit_vidx = img_meta.get("video_index")
+        video_idx = int(float(explicit_vidx)) if is_finite_number(explicit_vidx) else 0
 
         anns = anns_by_img.get(img_id, [])
         frame_instances: List[PoseInstance] = []
         per_cat_count: Dict[str, int] = {}
 
         for ann in anns:
-            cat_id = int(ann.get("category_id", 0))
+            raw_cat_id = ann.get("category_id")
+            cat_id = int(float(raw_cat_id)) if is_finite_number(raw_cat_id) else 0
             cat = categories.get(cat_id, {})
             cat_name = str(cat.get("name") or f"class_{cat_id}").strip()
             cat_kps = (
@@ -627,15 +650,18 @@ def read_pose_from_coco_json(coco_path: str | Path) -> PoseDataset:
                 if isinstance(cat.get("keypoints"), list)
                 else []
             )
+            explicit_inst_name = str(ann.get("instance_name") or "").strip()
             track_id_raw = ann.get("track_id", ann.get("instance_id"))
             if track_id_raw is not None and is_finite_number(track_id_raw):
-                tid = int(track_id_raw)
-                inst_name = f"{cat_name}_{tid}"
+                tid = int(float(track_id_raw))
+                inst_name = explicit_inst_name or f"{cat_name}_{tid}"
             else:
                 idx_for_cat = per_cat_count.get(cat_name, 0)
                 per_cat_count[cat_name] = idx_for_cat + 1
                 tid = idx_for_cat
-                inst_name = f"{cat_name}_{idx_for_cat}" if len(anns) > 1 else cat_name
+                inst_name = explicit_inst_name or (
+                    f"{cat_name}_{idx_for_cat}" if len(anns) > 1 else cat_name
+                )
 
             raw_kps = ann.get("keypoints")
             kps: Dict[str, PosePoint] = {}
@@ -681,7 +707,8 @@ def read_pose_from_coco_json(coco_path: str | Path) -> PoseDataset:
                         else 1.0,
                         visibility=int(KeypointVisibility.VISIBLE),
                     )
-                    inst_name = "centroid"
+                    if not explicit_inst_name:
+                        inst_name = "centroid"
 
             if kps:
                 frame_instances.append(
@@ -701,12 +728,13 @@ def read_pose_from_coco_json(coco_path: str | Path) -> PoseDataset:
                     frame_index=int(frame_idx),
                     instances=frame_instances,
                     image_path=file_name,
-                    image_width=int(img_meta["width"])
+                    image_width=int(float(img_meta["width"]))
                     if is_finite_number(img_meta.get("width"))
                     else None,
-                    image_height=int(img_meta["height"])
+                    image_height=int(float(img_meta["height"]))
                     if is_finite_number(img_meta.get("height"))
                     else None,
+                    video_index=video_idx,
                     video_name=path.stem,
                 )
             )
@@ -720,7 +748,12 @@ def read_pose_from_coco_json(coco_path: str | Path) -> PoseDataset:
         metadata={"source_path": str(path)},
     )
     dataset.keypoints = dataset.resolved_keypoints()
-    dataset.instances = dataset.resolved_instances()
+    slots, slot_map = dataset.resolve_instance_slots()
+    for frame in dataset.frames:
+        for inst in frame.instances:
+            if id(inst) in slot_map:
+                inst.instance_name = slot_map[id(inst)]
+    dataset.instances = slots
     dataset.multi_animal = dataset.is_multi_animal()
     return dataset
 
@@ -738,6 +771,7 @@ def write_pose_to_coco_json(
 
     schema = dataset.to_pose_schema(preset=pose_schema_preset)
     keypoints = list(schema.keypoints)
+    instances_order, slot_map = dataset.resolve_instance_slots()
     kp_to_1based = {name: idx + 1 for idx, name in enumerate(keypoints)}
     skeleton_1based = [
         [kp_to_1based[a], kp_to_1based[b]]
@@ -818,6 +852,9 @@ def write_pose_to_coco_json(
                 bh = max(1.0, (max_y - min_y) + 2.0 * pad)
                 bbox = [round(bx1, 4), round(by1, 4), round(bw, 4), round(bh, 4)]
 
+            resolved_inst_name = (
+                slot_map.get(id(inst)) or str(inst.instance_name or "").strip()
+            )
             ann_record: Dict[str, Any] = {
                 "id": ann_id,
                 "image_id": img_idx,
@@ -827,7 +864,7 @@ def write_pose_to_coco_json(
                 "bbox": bbox,
                 "area": round(float(bbox[2] * bbox[3]), 4),
                 "iscrowd": 0,
-                "instance_name": str(inst.instance_name or ""),
+                "instance_name": resolved_inst_name,
             }
             if inst.track_id is not None:
                 ann_record["track_id"] = int(inst.track_id)
@@ -850,7 +887,7 @@ def write_pose_to_coco_json(
         "frames_exported": len(images),
         "annotations_exported": len(annotations),
         "keypoints": keypoints,
-        "instances": dataset.resolved_instances(),
+        "instances": instances_order,
     }
 
 
@@ -872,7 +909,8 @@ def write_pose_to_tracking_csv(
             "Cannot export Annolid tracking CSV: dataset contains no keypoints."
         )
 
-    instances = dataset.resolved_instances() or ["instance_0"]
+    resolved_slots, slot_map = dataset.resolve_instance_slots()
+    instances = resolved_slots or ["instance_0"]
     inst_to_tid = {name: idx for idx, name in enumerate(instances)}
     single_centroid_only = keypoints == ["centroid"]
 
@@ -904,7 +942,11 @@ def write_pose_to_tracking_csv(
         fidx = int(frame.frame_index)
         frame_had_row = False
         for inst in frame.instances:
-            inst_name = str(inst.instance_name or "").strip() or instances[0]
+            inst_name = (
+                slot_map.get(id(inst))
+                or str(inst.instance_name or "").strip()
+                or instances[0]
+            )
             tid = (
                 int(inst.track_id)
                 if inst.track_id is not None and int(inst.track_id) >= 0

@@ -50,6 +50,7 @@ from annolid.utils.annotation_store_codec import (
     frame_number_from_raw_line as frame_number_from_raw_line,
     install_labelme_json_store_hook as install_labelme_json_store_hook,
     is_legacy_frameless_raw_bytes as is_legacy_frameless_raw_bytes,
+    iter_updated_ndjson_bytes as iter_updated_ndjson_bytes,
     iter_updated_ndjson_lines as iter_updated_ndjson_lines,
     legacy_frame_for_index as legacy_frame_for_index,
     load_labelme_json as load_labelme_json,
@@ -441,16 +442,31 @@ class AnnotationStore:
                 return
 
             try:
-                raw_lines = self.store_path.read_text(encoding="utf-8").splitlines()
+                raw_lines = self.store_path.read_text(
+                    encoding="utf-8", errors="surrogateescape"
+                ).splitlines()
             except OSError as exc:
                 raise AnnotationStoreError(
                     f"Failed to read annotation store {self.store_path}: {exc}"
                 ) from exc
 
+            sorted_seeds = sorted(
+                int(s) for s in self._discover_manual_seed_frames() if int(s) >= 0
+            )
+
+            def _infer_frame_fast(rec: Dict[str, Any], idx: int) -> Optional[int]:
+                return frame_key_for_record(
+                    rec,
+                    idx,
+                    legacy_frame_fn=lambda row_idx: legacy_frame_for_index(
+                        row_idx, sorted_non_negative_seeds=sorted_seeds
+                    ),
+                )
+
             rewritten_lines, cache_records, needs_rewrite = (
                 migrate_raw_lines_with_explicit_frames(
                     raw_lines,
-                    infer_frame_fn=self._frame_key_for_record,
+                    infer_frame_fn=_infer_frame_fast,
                     store_path=self.store_path,
                 )
             )
@@ -597,6 +613,7 @@ class AnnotationStore:
                         except OSError:
                             pass
                 if removed > 0 and temp_path is not None:
+                    self._copy_existing_mode(temp_path)
                     temp_path.replace(self.store_path)
                     try:
                         stat = self.store_path.stat()
@@ -630,24 +647,35 @@ class AnnotationStore:
                     except OSError:
                         pass
 
-    def _write_lines_atomically(self, lines: Iterable[str]) -> None:
+    def _copy_existing_mode(self, temp_path: Path) -> None:
+        try:
+            mode = self.store_path.stat().st_mode & 0o777
+            os.chmod(temp_path, mode)
+        except OSError:
+            pass
+
+    def _write_lines_atomically(self, lines: Iterable[Union[str, bytes]]) -> None:
         temp_path: Optional[Path] = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
+                mode="wb",
                 dir=str(self.store_path.parent),
                 prefix=f"{self.store_path.name}.",
                 suffix=".tmp",
                 delete=False,
             ) as fh:
                 temp_path = Path(fh.name)
-                fh.writelines(lines)
+                for chunk in lines:
+                    if isinstance(chunk, (bytes, bytearray, memoryview)):
+                        fh.write(chunk)
+                    else:
+                        fh.write(str(chunk).encode("utf-8", errors="surrogateescape"))
                 fh.flush()
                 try:
                     os.fsync(fh.fileno())
                 except OSError:
                     pass
+            self._copy_existing_mode(temp_path)
             temp_path.replace(self.store_path)
         finally:
             if temp_path is not None and temp_path.exists():
@@ -722,7 +750,8 @@ class AnnotationStore:
             line_offsets: list[Tuple[Any, Optional[int], Dict[str, Any], int]] = []
             with self.store_path.open("ab+") as fh:
                 fh.seek(0, os.SEEK_END)
-                cursor = int(fh.tell())
+                initial_size = int(fh.tell())
+                cursor = initial_size
                 leading_newline = b""
                 if cursor > 0:
                     fh.seek(cursor - 1)
@@ -738,8 +767,18 @@ class AnnotationStore:
                     line_offsets.append((frame_key, offset_frame_key, record, cursor))
                     chunks.append(raw_line)
                     cursor += len(raw_line)
-                fh.write(b"".join(chunks))
-                fh.flush()
+                try:
+                    fh.write(b"".join(chunks))
+                    fh.flush()
+                except BaseException:
+                    try:
+                        fh.seek(initial_size)
+                        fh.truncate(initial_size)
+                        fh.flush()
+                    except OSError:
+                        pass
+                    AnnotationStore.invalidate_cache(self.store_path)
+                    raise
 
             # Keep the cache in sync without re-reading the entire file (O(K) append).
             with AnnotationStore._CACHE_LOCK:
@@ -906,14 +945,14 @@ class AnnotationStore:
                     else None
                 )
 
-            def _iter_updated_lines() -> Iterable[str]:
-                with self.store_path.open("r", encoding="utf-8", newline="\n") as fh:
-                    yield from iter_updated_ndjson_lines(
+            def _iter_updated_bytes() -> Iterable[bytes]:
+                with self.store_path.open("rb") as fh:
+                    yield from iter_updated_ndjson_bytes(
                         fh, normalized_updates, last_line_for_update
                     )
 
             try:
-                self._write_lines_atomically(_iter_updated_lines())
+                self._write_lines_atomically(_iter_updated_bytes())
             except OSError as exc:
                 raise AnnotationStoreError(
                     f"Failed to rewrite annotation store {self.store_path}: {exc}"
@@ -1016,47 +1055,127 @@ class AnnotationStore:
                     else None
                 )
 
-            keep_indices = set(last_line_by_frame.values())
+            # Stream compacted output in a single pass while validating each kept
+            # line inline; only trigger a fallback recovery scan if a corrupt tail
+            # line is actually encountered.
+            def _write_compacted_temp(
+                *, validate_inline: bool
+            ) -> Tuple[Path, Dict[int, int], Set[int]]:
+                offsets: Dict[int, int] = {}
+                bad_frames: Set[int] = set()
+                tmp_file: Optional[Path] = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=str(self.store_path.parent),
+                        prefix=f"{self.store_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as destination:
+                        tmp_file = Path(destination.name)
+                        cursor = 0
+                        if sort_by_frame:
+                            with self.store_path.open("rb") as source:
+                                for frame_num in sorted(last_offset_by_frame):
+                                    source.seek(last_offset_by_frame[frame_num])
+                                    raw_line = source.readline()
+                                    if (
+                                        validate_inline
+                                        and decode_ndjson_frame_record(
+                                            raw_line, frame_num
+                                        )
+                                        is None
+                                    ):
+                                        bad_frames.add(frame_num)
+                                        continue
+                                    if not raw_line.endswith(b"\n"):
+                                        raw_line += b"\n"
+                                    offsets[frame_num] = cursor
+                                    destination.write(raw_line)
+                                    cursor += len(raw_line)
+                        else:
+                            keep_indices = set(last_line_by_frame.values())
+                            with self.store_path.open("rb") as source:
+                                for line_idx, raw_line in enumerate(source):
+                                    if line_idx not in keep_indices:
+                                        continue
+                                    frame_num = self._frame_number_from_raw_bytes(
+                                        raw_line
+                                    )
+                                    if frame_num is None:
+                                        continue
+                                    if (
+                                        validate_inline
+                                        and decode_ndjson_frame_record(
+                                            raw_line, frame_num
+                                        )
+                                        is None
+                                    ):
+                                        bad_frames.add(frame_num)
+                                        continue
+                                    if not raw_line.endswith(b"\n"):
+                                        raw_line += b"\n"
+                                    offsets[frame_num] = cursor
+                                    destination.write(raw_line)
+                                    cursor += len(raw_line)
+                        if not bad_frames:
+                            destination.flush()
+                            try:
+                                os.fsync(destination.fileno())
+                            except OSError:
+                                pass
+                    return tmp_file, offsets, bad_frames
+                except OSError:
+                    if tmp_file is not None and tmp_file.exists():
+                        try:
+                            tmp_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+
+            corrupt_frames: Set[int] = set()
             new_offsets: Dict[int, int] = {}
             temp_path: Optional[Path] = None
             try:
-                with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    dir=str(self.store_path.parent),
-                    prefix=f"{self.store_path.name}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as destination:
-                    temp_path = Path(destination.name)
-                    cursor = 0
-                    if sort_by_frame:
-                        with self.store_path.open("rb") as source:
-                            for frame_num in sorted(last_offset_by_frame):
-                                source.seek(last_offset_by_frame[frame_num])
-                                raw_line = source.readline()
-                                if not raw_line.endswith(b"\n"):
-                                    raw_line += b"\n"
-                                new_offsets[frame_num] = cursor
-                                destination.write(raw_line)
-                                cursor += len(raw_line)
-                    else:
-                        with self.store_path.open("rb") as source:
-                            for line_idx, raw_line in enumerate(source):
-                                if line_idx not in keep_indices:
-                                    continue
-                                frame_num = self._frame_number_from_raw_bytes(raw_line)
-                                if frame_num is None:
-                                    continue
-                                if not raw_line.endswith(b"\n"):
-                                    raw_line += b"\n"
-                                new_offsets[frame_num] = cursor
-                                destination.write(raw_line)
-                                cursor += len(raw_line)
-                    destination.flush()
-                    try:
-                        os.fsync(destination.fileno())
-                    except OSError:
-                        pass
+                temp_path, new_offsets, corrupt_frames = _write_compacted_temp(
+                    validate_inline=True
+                )
+                if corrupt_frames:
+                    if temp_path.exists():
+                        try:
+                            temp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    temp_path = None
+                    valid_line_by_frame: Dict[int, int] = {}
+                    valid_offset_by_frame: Dict[int, int] = {}
+                    with self.store_path.open("rb") as source:
+                        line_idx = 0
+                        while True:
+                            offset = int(source.tell())
+                            raw_line = source.readline()
+                            if raw_line == b"":
+                                break
+                            if raw_line.strip():
+                                fnum = self._frame_number_from_raw_bytes(raw_line)
+                                if fnum in corrupt_frames and (
+                                    decode_ndjson_frame_record(raw_line, fnum)
+                                    is not None
+                                ):
+                                    valid_line_by_frame[fnum] = line_idx
+                                    valid_offset_by_frame[fnum] = offset
+                            line_idx += 1
+                    for fnum in corrupt_frames:
+                        if fnum in valid_line_by_frame:
+                            last_line_by_frame[fnum] = valid_line_by_frame[fnum]
+                            last_offset_by_frame[fnum] = valid_offset_by_frame[fnum]
+                        else:
+                            last_line_by_frame.pop(fnum, None)
+                            last_offset_by_frame.pop(fnum, None)
+                    temp_path, new_offsets, _ = _write_compacted_temp(
+                        validate_inline=False
+                    )
+                self._copy_existing_mode(temp_path)
                 temp_path.replace(self.store_path)
             except OSError as exc:
                 raise AnnotationStoreError(
@@ -1069,11 +1188,12 @@ class AnnotationStore:
                     except OSError:
                         pass
 
+            actual_removed = max(0, total_valid_lines - len(new_offsets))
             try:
                 stat = self.store_path.stat()
             except OSError:
                 AnnotationStore.invalidate_cache(self.store_path)
-                return redundant
+                return actual_removed
 
             new_sig = self._stat_signature(stat)
             cache_payload: Dict[str, Any] = {
@@ -1087,11 +1207,11 @@ class AnnotationStore:
                 "latest_frame_cache": {},
                 "has_legacy_frameless": False,
             }
-            if prev_records is not None:
+            if prev_records is not None and not corrupt_frames:
                 cache_payload["records"] = prev_records
                 cache_payload["records_complete"] = True
             AnnotationStore._cache_set(self.store_path, cache_payload)
-            return redundant
+            return actual_removed
 
     def _ensure_latest_offsets(
         self,
@@ -1242,77 +1362,78 @@ class AnnotationStore:
                 record_predicate=record_predicate,
             )
 
-        try:
-            stat = self.store_path.stat()
-        except OSError:
-            return {}
-        signature = self._stat_signature(stat)
-
-        try:
-            with self.store_path.open("rb") as fh:
-                (
-                    latest_offsets,
-                    matched_latest_offsets,
-                    total_lines,
-                    has_legacy_frameless,
-                ) = scan_latest_frame_offsets(fh, needles=needle_tuple)
-        except OSError:
-            return {}
-
-        if has_legacy_frameless:
-            return filter_records_by_byte_needles(
-                self._load_records(),
-                needle_tuple,
-                buffered=buffered,
-                record_predicate=record_predicate,
-            )
-
-        # Publish the warmed offset index into the shared cache when unchanged.
-        try:
-            post_stat = self.store_path.stat()
-            file_unchanged = self._stat_signature(post_stat) == signature
-        except OSError:
-            file_unchanged = False
-
-        if file_unchanged:
-            with AnnotationStore._CACHE_LOCK:
-                current = AnnotationStore._cache_get_locked(
-                    self.store_path, promote=False
-                )
-                if not (
-                    isinstance(current, dict)
-                    and current.get("latest_offset_signature") == signature
-                    and isinstance(current.get("latest_frame_offsets"), dict)
-                ):
-                    cache_entry = (
-                        dict(current)
-                        if isinstance(current, dict)
-                        and self._cache_matches_stat(
-                            current, stat, signature_key="signature"
-                        )
-                        else {}
-                    )
-                    cache_entry["mtime"] = stat.st_mtime
-                    cache_entry["size"] = stat.st_size
-                    cache_entry["signature"] = signature
-                    cache_entry["latest_frame_offsets"] = latest_offsets
-                    cache_entry["latest_offset_signature"] = signature
-                    cache_entry["latest_total_lines"] = total_lines
-                    cache_entry["latest_frame_cache"] = {}
-                    cache_entry["has_legacy_frameless"] = False
-                    AnnotationStore._cache_set(self.store_path, cache_entry)
-
         results: Dict[int, Dict[str, Any]] = {}
-        if matched_latest_offsets:
+        for attempt in range(2):
+            try:
+                stat = self.store_path.stat()
+            except OSError:
+                return {}
+            signature = self._stat_signature(stat)
+
             try:
                 with self.store_path.open("rb") as fh:
-                    results = read_matched_offsets_from_stream(
-                        fh,
+                    (
+                        latest_offsets,
                         matched_latest_offsets,
-                        record_predicate=record_predicate,
-                    )
+                        total_lines,
+                        has_legacy_frameless,
+                    ) = scan_latest_frame_offsets(fh, needles=needle_tuple)
+                    if has_legacy_frameless:
+                        return filter_records_by_byte_needles(
+                            self._load_records(),
+                            needle_tuple,
+                            buffered=buffered,
+                            record_predicate=record_predicate,
+                        )
+                    if matched_latest_offsets:
+                        results = read_matched_offsets_from_stream(
+                            fh,
+                            matched_latest_offsets,
+                            record_predicate=record_predicate,
+                        )
+                    else:
+                        results = {}
             except OSError:
-                pass
+                return {}
+
+            try:
+                post_stat = self.store_path.stat()
+                file_unchanged = self._stat_signature(post_stat) == signature
+            except OSError:
+                file_unchanged = False
+
+            if not file_unchanged and attempt == 0:
+                AnnotationStore.invalidate_cache(self.store_path)
+                continue
+
+            if file_unchanged:
+                with AnnotationStore._CACHE_LOCK:
+                    current = AnnotationStore._cache_get_locked(
+                        self.store_path, promote=False
+                    )
+                    if not (
+                        isinstance(current, dict)
+                        and current.get("latest_offset_signature") == signature
+                        and isinstance(current.get("latest_frame_offsets"), dict)
+                    ):
+                        cache_entry = (
+                            dict(current)
+                            if isinstance(current, dict)
+                            and self._cache_matches_stat(
+                                current, stat, signature_key="signature"
+                            )
+                            else {}
+                        )
+                        cache_entry["mtime"] = stat.st_mtime
+                        cache_entry["size"] = stat.st_size
+                        cache_entry["signature"] = signature
+                        cache_entry["latest_frame_offsets"] = latest_offsets
+                        cache_entry["latest_offset_signature"] = signature
+                        cache_entry["latest_total_lines"] = total_lines
+                        cache_entry["latest_frame_cache"] = {}
+                        cache_entry["has_legacy_frameless"] = False
+                        AnnotationStore._cache_set(self.store_path, cache_entry)
+            break
 
         return apply_buffered_needle_overlay(
             results,
@@ -1468,7 +1589,9 @@ class AnnotationStore:
                 if current_sig != sig:
                     AnnotationStore.invalidate_cache(self.store_path)
                     continue
-            return None
+            # Latest line at offset failed decode even though file did not change:
+            # fall back to full scan to recover any earlier valid record for this frame.
+            return self._load_records().get(frame_key)
         return None
 
     def get_frames_fast(self, frames: Iterable[int]) -> Dict[int, Dict[str, Any]]:
@@ -1570,14 +1693,21 @@ class AnnotationStore:
                         for frame, data in decoded:
                             self._lru_frame_cache_put(target_cache, frame, data)
 
-            if saw_mismatch and attempt == 0:
-                try:
-                    current_sig = self._stat_signature(self.store_path.stat())
-                except OSError:
-                    return results
-                if current_sig != sig:
-                    AnnotationStore.invalidate_cache(self.store_path)
-                    continue
+            if saw_mismatch:
+                if attempt == 0:
+                    try:
+                        current_sig = self._stat_signature(self.store_path.stat())
+                    except OSError:
+                        return results
+                    if current_sig != sig:
+                        AnnotationStore.invalidate_cache(self.store_path)
+                        continue
+                loaded = self._load_records()
+                for frame in frame_keys:
+                    if frame not in results:
+                        rec = loaded.get(frame)
+                        if isinstance(rec, dict):
+                            results[frame] = rec
             return results
 
         return results
@@ -1712,17 +1842,36 @@ class AnnotationStore:
                 return self._cached_records_or_empty()
 
             new_sig = self._stat_signature(stat)
-            AnnotationStore._cache_set(
-                self.store_path,
-                {
-                    "mtime": stat.st_mtime,
-                    "size": stat.st_size,
-                    "signature": new_sig,
-                    "records": records,
-                    "records_complete": True,
-                    "explicit_frame_signature": new_sig,
-                },
-            )
+            try:
+                post_stat = self.store_path.stat()
+                file_unchanged = self._stat_signature(post_stat) == new_sig
+            except OSError:
+                file_unchanged = False
+            if not file_unchanged:
+                if attempt == 0:
+                    AnnotationStore.invalidate_cache(self.store_path)
+                    continue
+                return records
+
+            with AnnotationStore._CACHE_LOCK:
+                existing = AnnotationStore._cache_get_locked(
+                    self.store_path, promote=False
+                )
+                cache_entry = (
+                    dict(existing)
+                    if isinstance(existing, dict)
+                    and self._cache_matches_stat(
+                        existing, stat, signature_key="signature"
+                    )
+                    else {}
+                )
+                cache_entry["mtime"] = stat.st_mtime
+                cache_entry["size"] = stat.st_size
+                cache_entry["signature"] = new_sig
+                cache_entry["records"] = records
+                cache_entry["records_complete"] = True
+                cache_entry["explicit_frame_signature"] = new_sig
+                AnnotationStore._cache_set(self.store_path, cache_entry)
             return records
 
         return self._cached_records_or_empty()
@@ -2007,7 +2156,7 @@ def iter_dual_source_frame_records(
         if not isinstance(payload, dict):
             continue
         frame_num = AnnotationStore.frame_number_from_path(json_path)
-        if frame_num is not None:
+        if frame_num is not None and ("shapes" in payload or "imagePath" in payload):
             try:
                 seen_store_frames.add((json_path.parent.resolve(), int(frame_num)))
             except OSError:
@@ -2075,6 +2224,7 @@ __all__ = [
     "iter_annotation_stores_in_dir",
     "iter_dual_source_frame_paths",
     "iter_dual_source_frame_records",
+    "iter_updated_ndjson_bytes",
     "iter_updated_ndjson_lines",
     "legacy_frame_for_index",
     "load_labelme_json",

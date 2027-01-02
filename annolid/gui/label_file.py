@@ -214,15 +214,20 @@ class LabelFile:
         flags=None,
         caption=None,
     ):
-        raw_image_data = (
-            bytes(imageData) if isinstance(imageData, (bytes, bytearray)) else imageData
-        )
+        raw_image_data = None
         encoded_image_data = None
-        if raw_image_data is not None:
+        if isinstance(imageData, (bytes, bytearray)):
+            raw_image_data = bytes(imageData)
             imageHeight, imageWidth = self._check_image_height_and_width(
                 raw_image_data, imageHeight, imageWidth
             )
             encoded_image_data = base64.b64encode(raw_image_data).decode("utf-8")
+        elif isinstance(imageData, str) and imageData.strip():
+            encoded_image_data = imageData.strip()
+            raw_image_data = base64.b64decode(encoded_image_data.encode("utf-8"))
+            imageHeight, imageWidth = self._check_image_height_and_width(
+                raw_image_data, imageHeight, imageWidth
+            )
         if otherData is None:
             otherData = {}
         if flags is None:

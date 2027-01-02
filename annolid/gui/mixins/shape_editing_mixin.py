@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+
 from qtpy import QtCore, QtWidgets
 from qtpy.QtCore import Qt
 
@@ -9,6 +11,7 @@ from annolid.gui.polygon_tools import collapse_polygon_shape
 from annolid.gui.polygon_tools import is_collapsed_polygon
 from annolid.gui.polygon_tools import restore_polygon_shape
 from annolid.utils.logger import logger
+from annolid.utils.zone_shapes import is_zone_shape_payload
 
 
 def _shape_creation_controller_for(host: object) -> ShapeCreationController:
@@ -27,6 +30,29 @@ class ShapeEditingMixin:
     @property
     def shape_creation_controller(self) -> ShapeCreationController:
         return _shape_creation_controller_for(self)
+
+    def _load_shapes_preserving_caption(self, shapes, *, replace: bool = True) -> None:
+        load_fn = getattr(self, "loadShapes", None)
+        if not callable(load_fn):
+            editor = (
+                self._active_shape_editor()
+                if hasattr(self, "_active_shape_editor")
+                else getattr(self, "canvas", None)
+            )
+            if editor is not None and hasattr(editor, "loadShapes"):
+                editor.loadShapes(shapes, replace=replace)
+            return
+        try:
+            params = inspect.signature(load_fn).parameters
+            supports_preserve = "preserve_caption" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports_preserve = False
+        if supports_preserve:
+            load_fn(shapes, replace=replace, preserve_caption=True)
+        else:
+            load_fn(shapes, replace=replace)
 
     def _sync_shape_visibility_without_signal(self, shape, visible: bool) -> bool:
         visible_flag = bool(visible)
@@ -151,7 +177,7 @@ class ShapeEditingMixin:
                 )
             try:
                 if hasattr(active_editor, "set_shapes"):
-                    active_editor.set_shapes(list(getattr(canvas, "shapes", []) or []))
+                    active_editor.set_shapes(getattr(canvas, "shapes", []))
             except Exception as exc:
                 logger.debug(
                     "Failed refreshing active editor shapes after delete: %s", exc
@@ -244,7 +270,7 @@ class ShapeEditingMixin:
         if not self.canvas.shapesBackups:
             self.canvas.storeShapes()
         self.canvas.deSelectShape()
-        self.loadShapes(replacement, replace=True)
+        self._load_shapes_preserving_caption(replacement, replace=True)
         self.canvas.selectShapes([merged])
         self.setDirty()
         return True
@@ -390,10 +416,7 @@ class ShapeEditingMixin:
         if not getattr(canvas, "shapesBackups", None):
             canvas.storeShapes()
         canvas.deSelectShape()
-        if hasattr(self, "loadShapes"):
-            self.loadShapes(result.shapes, replace=True)
-        else:
-            canvas.loadShapes(result.shapes, replace=True)
+        self._load_shapes_preserving_caption(result.shapes, replace=True)
 
         # Select the merged survivor instance keypoints.
         merged_groups = group_pose_instance_shapes(
@@ -478,6 +501,12 @@ class ShapeEditingMixin:
         for shape in duplicated:
             if shape is not None and id(shape) not in existing_ids:
                 self.addLabel(shape, rebuild_unique=False)
+        if (
+            hasattr(self.canvas, "isNegativeFrame")
+            and self.canvas.isNegativeFrame()
+            and any(not is_zone_shape_payload(s) for s in duplicated if s is not None)
+        ):
+            self.canvas.setNegativeFrame(False)
         if getattr(self, "large_image_view", None) is not None:
             self.large_image_view.set_shapes(self.canvas.shapes)
         self._rebuild_unique_label_list()
@@ -506,6 +535,8 @@ class ShapeEditingMixin:
         for shape in selected:
             clone = shape.copy()
             clone.locked = False
+            if isinstance(getattr(clone, "other_data", None), dict):
+                clone.other_data.pop("overlay_locked", None)
             clone.selected = False
             clone.shared_vertex_ids = []
             clone.shared_edge_ids = []
@@ -539,6 +570,8 @@ class ShapeEditingMixin:
         for template in clipboard:
             clone = template.copy()
             clone.locked = False
+            if isinstance(getattr(clone, "other_data", None), dict):
+                clone.other_data.pop("overlay_locked", None)
             clone.selected = False
             clone.shared_vertex_ids = []
             clone.shared_edge_ids = []
@@ -555,13 +588,19 @@ class ShapeEditingMixin:
             canvas.shapes.append(shape)
             canvas.visible[id(shape)] = bool(getattr(shape, "visible", True))
             self.addLabel(shape, rebuild_unique=False)
+        if (
+            hasattr(canvas, "isNegativeFrame")
+            and canvas.isNegativeFrame()
+            and any(not is_zone_shape_payload(s) for s in pasted)
+        ):
+            canvas.setNegativeFrame(False)
         if hasattr(canvas, "_shared_finalize_topology_edit"):
             canvas._shared_finalize_topology_edit()
         canvas.storeShapes()
         large_view = getattr(self, "large_image_view", None)
         if large_view is not None and hasattr(large_view, "set_shapes"):
             try:
-                large_view.set_shapes(list(canvas.shapes))
+                large_view.set_shapes(canvas.shapes)
             except Exception as exc:
                 logger.debug("Failed syncing pasted shapes to tiled view: %s", exc)
         self._rebuild_unique_label_list()
@@ -659,6 +698,8 @@ class ShapeEditingMixin:
             except Exception as exc:
                 logger.debug("Failed updating polygon tool action state: %s", exc)
         if changed:
+            if hasattr(canvas, "storeShapes"):
+                canvas.storeShapes()
             self.setDirty()
         return changed
 
@@ -774,29 +815,36 @@ class ShapeEditingMixin:
 
     def _selected_shapes_for_polygon_tools(self) -> list:
         shapes = []
+        seen_ids: set[int] = set()
+
+        def _append_unique(shape) -> None:
+            if shape is None:
+                return
+            sid = id(shape)
+            if sid not in seen_ids:
+                seen_ids.add(sid)
+                shapes.append(shape)
+
         editor = self._active_shape_editor()
         for candidate in (
             list(getattr(editor, "selectedShapes", []) or []),
             list(getattr(self.canvas, "selectedShapes", []) or []),
         ):
             for shape in candidate:
-                if shape is not None and shape not in shapes:
-                    shapes.append(shape)
+                _append_unique(shape)
         for item in self.labelList.selectedItems():
             try:
                 shape = item.shape()
             except Exception:
                 shape = None
-            if shape is not None and shape not in shapes:
-                shapes.append(shape)
+            _append_unique(shape)
         current = self.currentItem()
         if current is not None:
             try:
                 shape = current.shape()
             except Exception:
                 shape = None
-            if shape is not None and shape not in shapes:
-                shapes.append(shape)
+            _append_unique(shape)
         return shapes
 
     def canCollapseSelectedPolygons(self) -> bool:

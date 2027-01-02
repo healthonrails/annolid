@@ -162,6 +162,8 @@ def test_lean_install_frozen_bundle_and_gui_submodules_without_pandas() -> None:
             "annolid.engine.cli_commands.parsers_behavior",
             "annolid.engine.cli_commands.parsers_data_io",
             "annolid.engine.cli_commands.parsers_tracking_pose",
+            "annolid.gui.annotation_shape_loader",
+            "annolid.gui.controllers.frame_annotation_cache_controller",
             "annolid.gui.controllers.menu",
             "annolid.gui.controllers.menu_ai_tools",
             "annolid.gui.controllers.menu_view_analysis",

@@ -50,6 +50,8 @@ from annolid.annotation.pose_interop.model import (
     PoseFrame,
     PoseInstance,
     PosePoint,
+    dedup_pairs,
+    dedup_preserve_order,
     is_finite_number,
     normalize_shape_mode,
 )
@@ -57,6 +59,7 @@ from annolid.annotation.pose_schema import PoseSchema
 from annolid.annotation.shape_identity import resolve_point_shape_identity
 from annolid.utils.annotation_compat import __version__ as LABELME_VERSION
 from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
+from annolid.utils.annotation_store_codec import _record_to_labelme_payload
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.zone_shapes import is_zone_shape_payload
 
@@ -90,13 +93,27 @@ def _resolve_point_instance_and_keypoint(
     *,
     payload_instance: str,
     pose_schema: Optional[PoseSchema],
+    default_instance: str = "instance_0",
 ) -> Tuple[str, str, Optional[int]]:
     """Resolve ``(instance_name, keypoint_name, group_id)`` from a LabelMe point shape."""
     return resolve_point_shape_identity(
         shape,
         payload_instance=payload_instance,
         pose_schema=pose_schema,
+        default_instance=default_instance,
     )
+
+
+def _split_stem_prefix_and_frame(stem: str) -> Tuple[str, Optional[int]]:
+    match = _FRAME_NUM_RE.search(stem)
+    if not match:
+        return "", None
+    try:
+        fidx = int(match.group(1))
+    except ValueError:
+        return "", None
+    prefix = stem[: match.start()].rstrip("_- ")
+    return prefix, fidx
 
 
 def _parse_labelme_payload_to_frame(
@@ -106,6 +123,8 @@ def _parse_labelme_payload_to_frame(
     pose_schema: Optional[PoseSchema],
     source_json_path: Optional[Path] = None,
     video_name: str = "",
+    video_index: int = 0,
+    default_instance: str = "instance_0",
 ) -> PoseFrame:
     shapes = payload.get("shapes")
     if not isinstance(shapes, list):
@@ -141,6 +160,7 @@ def _parse_labelme_payload_to_frame(
             shape,
             payload_instance=payload_instance,
             pose_schema=pose_schema,
+            default_instance=default_instance,
         )
         if not kp_name:
             continue
@@ -197,17 +217,20 @@ def _parse_labelme_payload_to_frame(
         image_path=str(payload.get("imagePath") or (src_img.name if src_img else "")),
         image_width=int(img_w) if is_finite_number(img_w) and int(img_w) > 0 else None,
         image_height=int(img_h) if is_finite_number(img_h) and int(img_h) > 0 else None,
-        video_index=0,
+        video_index=int(video_index),
         video_name=video_name,
-        source_json_path=str(source_json_path) if source_json_path else None,
+        source_json_path=str(source_json_path)
+        if (source_json_path is not None and source_json_path.is_file())
+        else None,
         source_image_path=str(src_img) if src_img else None,
     )
 
 
 def _has_any_valid_point_shape(
-    ordered_payloads: Sequence[Tuple[int, Mapping[str, Any], Optional[Path], str]],
+    ordered_payloads: Sequence[Tuple[Any, ...]],
 ) -> bool:
-    for _fidx, payload, _jpath, _vname in ordered_payloads:
+    for item in ordered_payloads:
+        payload = item[1]
         shapes = payload.get("shapes")
         if not isinstance(shapes, list):
             continue
@@ -230,7 +253,7 @@ def _has_any_valid_point_shape(
 
 
 def _build_shape_pose_frames(
-    ordered_payloads: Sequence[Tuple[int, Mapping[str, Any], Optional[Path], str]],
+    ordered_payloads: Sequence[Tuple[Any, ...]],
     *,
     pose_schema: Optional[PoseSchema],
     mode: str,
@@ -238,9 +261,16 @@ def _build_shape_pose_frames(
 ) -> List[PoseFrame]:
     """Build ``PoseFrame`` list from LabelMe payloads in ``centroids`` or ``all`` mode."""
     raw_obs: List[Dict[str, Any]] = []
-    frame_meta: Dict[int, Dict[str, Any]] = {}
+    frame_meta: Dict[Tuple[int, int], Dict[str, Any]] = {}
 
-    for fidx, payload, jpath, vname in ordered_payloads:
+    for item in ordered_payloads:
+        if len(item) >= 5:
+            fidx, payload, jpath, vname, vid = item[:5]
+        else:
+            fidx, payload, jpath, vname = item[:4]
+            vid = 0
+        vid_int = int(vid)
+        fidx_int = int(fidx)
         shapes = payload.get("shapes")
         if not isinstance(shapes, list):
             shapes = []
@@ -267,14 +297,16 @@ def _build_shape_pose_frames(
                 payload["annolid_flags_meta"].get("instance_label") or ""
             ).strip()
 
-        frame_meta[fidx] = {
+        frame_meta[(vid_int, fidx_int)] = {
             "image_path": str(
                 payload.get("imagePath") or (src_img.name if src_img else "")
             ),
             "image_width": img_w,
             "image_height": img_h,
             "video_name": vname,
-            "source_json_path": str(jpath) if jpath else None,
+            "source_json_path": str(jpath)
+            if (jpath is not None and jpath.is_file())
+            else None,
             "source_image_path": str(src_img) if src_img else None,
         }
 
@@ -312,7 +344,8 @@ def _build_shape_pose_frames(
             )
             raw_obs.append(
                 {
-                    "frame_index": int(fidx),
+                    "video_index": vid_int,
+                    "frame_index": fidx_int,
                     "x": float(xy[0]),
                     "y": float(xy[1]),
                     "score": _extract_shape_score(shape),
@@ -417,12 +450,16 @@ def _build_shape_pose_frames(
         if cnt > 1:
             colliding_inst_names.add(inst)
 
-    by_frame: Dict[int, Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
-    order_by_frame: Dict[int, List[Tuple[str, Optional[int]]]] = {}
-    kp_meta_by_slot: Dict[Tuple[int, str, Optional[int], str], Tuple[bool, float]] = {}
+    by_frame: Dict[Tuple[int, int], Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
+    order_by_frame: Dict[Tuple[int, int], List[Tuple[str, Optional[int]]]] = {}
+    kp_meta_by_slot: Dict[
+        Tuple[int, int, str, Optional[int], str], Tuple[bool, float]
+    ] = {}
 
     for o, inst_name, kp_name in resolved_obs:
+        vid = o["video_index"]
         fidx = o["frame_index"]
+        frame_key = (vid, fidx)
         gid = o["gid"]
 
         # When multiple observations resolve to the same uniquely-named instance
@@ -433,7 +470,7 @@ def _build_shape_pose_frames(
         merged_part_gids = not keep_gid and len(gids_by_inst.get(inst_name, set())) > 1
         effective_tid = None if merged_part_gids else gid
         key = (inst_name, gid if keep_gid else None)
-        fmap = by_frame.setdefault(fidx, {})
+        fmap = by_frame.setdefault(frame_key, {})
         if key not in fmap:
             fmap[key] = PoseInstance(
                 instance_name=inst_name,
@@ -441,12 +478,12 @@ def _build_shape_pose_frames(
                 track_id=effective_tid,
                 is_predicted=bool(o["is_predicted"]),
             )
-            order_by_frame.setdefault(fidx, []).append(key)
+            order_by_frame.setdefault(frame_key, []).append(key)
         inst_obj = fmap[key]
         if inst_obj.track_id is None and effective_tid is not None:
             inst_obj.track_id = effective_tid
 
-        slot = (fidx, key[0], key[1], kp_name)
+        slot = (vid, fidx, key[0], key[1], kp_name)
         new_score = float(o["score"]) if o["score"] is not None else -1.0
         prev_meta = kp_meta_by_slot.get(slot)
         if prev_meta is not None:
@@ -468,11 +505,12 @@ def _build_shape_pose_frames(
             inst_obj.is_predicted = True
 
     frames: List[PoseFrame] = []
-    for fidx in sorted(by_frame.keys()):
+    for frame_key in sorted(by_frame.keys()):
+        vid, fidx = frame_key
         instances = [
-            by_frame[fidx][k]
-            for k in order_by_frame.get(fidx, [])
-            if by_frame[fidx][k].keypoints
+            by_frame[frame_key][k]
+            for k in order_by_frame.get(frame_key, [])
+            if by_frame[frame_key][k].keypoints
         ]
         if not instances:
             continue
@@ -484,7 +522,7 @@ def _build_shape_pose_frames(
             ]
             if scores and inst_obj.score is None:
                 inst_obj.score = sum(scores) / len(scores)
-        meta = frame_meta[fidx]
+        meta = frame_meta[frame_key]
         frames.append(
             PoseFrame(
                 frame_index=int(fidx),
@@ -492,7 +530,7 @@ def _build_shape_pose_frames(
                 image_path=meta["image_path"],
                 image_width=meta["image_width"],
                 image_height=meta["image_height"],
-                video_index=0,
+                video_index=int(vid),
                 video_name=meta["video_name"],
                 source_json_path=meta["source_json_path"],
                 source_image_path=meta["source_image_path"],
@@ -540,7 +578,7 @@ def read_pose_from_labelme_dir(
     if root.is_file() and root.suffix.lower() == ".json":
         payload = load_labelme_json(root)
         fidx = _extract_frame_index_from_stem(root.stem) or 0
-        ordered_payloads = [(fidx, payload, root, root.parent.name)]
+        ordered_payloads = [(fidx, payload, root, root.parent.name, 0)]
         if mode == "body_parts":
             return _build_body_part_pose_dataset(
                 ordered_payloads,
@@ -558,15 +596,16 @@ def read_pose_from_labelme_dir(
             else ("all" if mode == "all" else "centroids")
         )
         if effective_mode == "points":
-            frames = [
-                _parse_labelme_payload_to_frame(
-                    payload,
-                    frame_index=fidx,
-                    pose_schema=schema_obj,
-                    source_json_path=root,
-                    video_name=root.parent.name,
-                )
-            ]
+            parsed_frame = _parse_labelme_payload_to_frame(
+                payload,
+                frame_index=fidx,
+                pose_schema=schema_obj,
+                source_json_path=root,
+                video_name=root.parent.name,
+                video_index=0,
+                default_instance=default_instance,
+            )
+            frames = [parsed_frame] if parsed_frame.instances else []
         else:
             frames = _build_shape_pose_frames(
                 ordered_payloads,
@@ -598,9 +637,13 @@ def read_pose_from_labelme_dir(
         return dataset
 
     # Collect per-frame payloads from AnnotationStore(s) first, then override with manual JSONs.
-    # Scope by parent directory so recursive multi-video reads never collide on frame index.
-    frame_payloads_by_dir: Dict[
+    # Scope by parent directory and (when multiple video prefixes coexist in one directory)
+    # by filename prefix so multi-video directories never overwrite each other on frame index.
+    store_payloads_by_dir: Dict[
         Path, Dict[int, Tuple[Mapping[str, Any], Optional[Path]]]
+    ] = {}
+    json_payloads_by_dir_prefix: Dict[
+        Path, Dict[str, Dict[int, Tuple[Mapping[str, Any], Optional[Path]]]]
     ] = {}
     ordered_non_numeric: List[Tuple[Path, Mapping[str, Any]]] = []
 
@@ -612,12 +655,15 @@ def read_pose_from_labelme_dir(
         )
         for store_path in store_files:
             store_dir = store_path.parent.resolve() if recursive else root.resolve()
-            bucket = frame_payloads_by_dir.setdefault(store_dir, {})
+            bucket = store_payloads_by_dir.setdefault(store_dir, {})
             store = AnnotationStore(store_path)
             for fidx in sorted(store.iter_frames()):
                 rec = store.get_frame(fidx)
                 if isinstance(rec, Mapping):
-                    bucket[int(fidx)] = (rec, None)
+                    bucket[int(fidx)] = (
+                        _record_to_labelme_payload(dict(rec)),
+                        store_path.parent.resolve(),
+                    )
 
     json_iter = root.rglob("*.json") if recursive else root.glob("*.json")
     for json_path in sorted(json_iter):
@@ -629,39 +675,85 @@ def read_pose_from_labelme_dir(
             continue
         if not isinstance(payload, Mapping) or "shapes" not in payload:
             continue
-        fidx = _extract_frame_index_from_stem(json_path.stem)
+        stem_prefix, fidx = _split_stem_prefix_and_frame(json_path.stem)
         if fidx is not None:
             dir_key = json_path.parent.resolve() if recursive else root.resolve()
-            frame_payloads_by_dir.setdefault(dir_key, {})[fidx] = (payload, json_path)
+            json_payloads_by_dir_prefix.setdefault(dir_key, {}).setdefault(
+                stem_prefix, {}
+            )[fidx] = (payload, json_path)
         else:
             ordered_non_numeric.append((json_path, payload))
 
-    ordered_payloads: List[Tuple[int, Mapping[str, Any], Optional[Path], str]] = []
-    if recursive and len(frame_payloads_by_dir) > 1:
+    # Build merged groups: each group is (group_name, video_index, {fidx: (payload, path)})
+    all_dirs = sorted(
+        set(store_payloads_by_dir.keys()) | set(json_payloads_by_dir_prefix.keys())
+    )
+    ordered_payloads: List[Tuple[int, Mapping[str, Any], Optional[Path], str, int]] = []
+    if recursive and len(all_dirs) > 1:
         seq_idx = 0
-        for dir_key in sorted(frame_payloads_by_dir.keys()):
-            bucket = frame_payloads_by_dir[dir_key]
-            for _fidx in sorted(bucket.keys()):
-                payload, jpath = bucket[_fidx]
-                ordered_payloads.append((seq_idx, payload, jpath, dir_key.name))
-                seq_idx += 1
+        for dir_key in all_dirs:
+            prefix_map = json_payloads_by_dir_prefix.get(dir_key, {})
+            store_map = store_payloads_by_dir.get(dir_key, {})
+            if len(prefix_map) > 1:
+                for pref in sorted(prefix_map.keys()):
+                    group_name = pref or dir_key.name
+                    for _fidx in sorted(prefix_map[pref].keys()):
+                        payload, jpath = prefix_map[pref][_fidx]
+                        ordered_payloads.append(
+                            (seq_idx, payload, jpath, group_name, 0)
+                        )
+                        seq_idx += 1
+                if store_map:
+                    for _fidx in sorted(store_map.keys()):
+                        payload, jpath = store_map[_fidx]
+                        ordered_payloads.append(
+                            (seq_idx, payload, jpath, dir_key.name, 0)
+                        )
+                        seq_idx += 1
+            else:
+                merged = dict(store_map)
+                if prefix_map:
+                    merged.update(next(iter(prefix_map.values())))
+                for _fidx in sorted(merged.keys()):
+                    payload, jpath = merged[_fidx]
+                    ordered_payloads.append((seq_idx, payload, jpath, dir_key.name, 0))
+                    seq_idx += 1
         next_idx = seq_idx
     else:
-        single_bucket = (
-            next(iter(frame_payloads_by_dir.values())) if frame_payloads_by_dir else {}
-        )
-        single_group = (
-            next(iter(frame_payloads_by_dir.keys())).name
-            if frame_payloads_by_dir
-            else root.name
-        )
-        for fidx in sorted(single_bucket.keys()):
-            payload, jpath = single_bucket[fidx]
-            ordered_payloads.append((fidx, payload, jpath, single_group))
-        next_idx = (max(single_bucket.keys()) + 1) if single_bucket else 0
+        single_dir = all_dirs[0] if all_dirs else root.resolve()
+        prefix_map = json_payloads_by_dir_prefix.get(single_dir, {})
+        store_map = store_payloads_by_dir.get(single_dir, {})
+        if len(prefix_map) > 1:
+            # Flat multi-video directory (e.g. video0_000000005.json & video1_000000005.json)
+            vid_cursor = 0
+            for pref in sorted(prefix_map.keys()):
+                group_name = pref or single_dir.name
+                bucket = prefix_map[pref]
+                for fidx in sorted(bucket.keys()):
+                    payload, jpath = bucket[fidx]
+                    ordered_payloads.append(
+                        (fidx, payload, jpath, group_name, vid_cursor)
+                    )
+                vid_cursor += 1
+            if store_map:
+                for fidx in sorted(store_map.keys()):
+                    payload, jpath = store_map[fidx]
+                    ordered_payloads.append(
+                        (fidx, payload, jpath, single_dir.name, vid_cursor)
+                    )
+            next_idx = max((item[0] for item in ordered_payloads), default=-1) + 1
+        else:
+            merged = dict(store_map)
+            if prefix_map:
+                merged.update(next(iter(prefix_map.values())))
+            single_group = single_dir.name if all_dirs else root.name
+            for fidx in sorted(merged.keys()):
+                payload, jpath = merged[fidx]
+                ordered_payloads.append((fidx, payload, jpath, single_group, 0))
+            next_idx = (max(merged.keys()) + 1) if merged else 0
 
     for jpath, payload in ordered_non_numeric:
-        ordered_payloads.append((next_idx, payload, jpath, jpath.parent.name))
+        ordered_payloads.append((next_idx, payload, jpath, jpath.parent.name, 0))
         next_idx += 1
 
     if mode == "body_parts":
@@ -684,13 +776,15 @@ def read_pose_from_labelme_dir(
 
     if effective_mode == "points":
         frames = []
-        for fidx, payload, jpath, vname in ordered_payloads:
+        for fidx, payload, jpath, vname, vid in ordered_payloads:
             frame = _parse_labelme_payload_to_frame(
                 payload,
                 frame_index=fidx,
                 pose_schema=schema_obj,
                 source_json_path=jpath,
                 video_name=vname,
+                video_index=vid,
+                default_instance=default_instance,
             )
             if frame.instances:
                 frames.append(frame)
@@ -935,11 +1029,30 @@ def write_pose_to_labelme_dir(
         written += 1
         written_files.append(str(out_json))
 
+    mapped_keypoints = dedup_preserve_order(
+        label_map.get(k, k) for k in dataset.resolved_keypoints()
+    )
     schema_written: Optional[str] = None
-    if write_pose_schema and dataset.resolved_keypoints():
-        schema = dataset.to_pose_schema(
+    if write_pose_schema and mapped_keypoints:
+        base_schema = dataset.to_pose_schema(
             preset=pose_schema_preset,
             instance_separator=instance_separator,
+        )
+        mapped_edges = dedup_pairs(
+            (label_map.get(a, a), label_map.get(b, b)) for a, b in base_schema.edges
+        )
+        mapped_sym = dedup_pairs(
+            (label_map.get(a, a), label_map.get(b, b))
+            for a, b in base_schema.symmetry_pairs
+        )
+        schema = PoseSchema(
+            version=base_schema.version,
+            keypoints=mapped_keypoints,
+            edges=mapped_edges,
+            symmetry_pairs=mapped_sym,
+            flip_idx=None,
+            instances=list(base_schema.instances),
+            instance_separator=base_schema.instance_separator,
         )
         schema_target = (
             Path(pose_schema_out).expanduser()
@@ -969,7 +1082,7 @@ def write_pose_to_labelme_dir(
         "json_skipped_existing": skipped,
         "points_written": total_points,
         "multi_animal": is_multi,
-        "keypoints": dataset.resolved_keypoints(),
+        "keypoints": mapped_keypoints,
         "instances": instances_order,
         "pose_schema": schema_written,
         "warnings": list(dataset.warnings),

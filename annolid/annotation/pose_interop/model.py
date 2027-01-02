@@ -9,6 +9,7 @@ COCO keypoints, and downstream behavior toolkits (SimBA, B-SOiD, VAME, movement)
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import csv
 import json
 import logging
 import math
@@ -445,11 +446,19 @@ def detect_pose_source_format(path: str | Path) -> str:
     suffix = target.suffix.lower()
     if suffix == ".csv":
         try:
-            with target.open("r", encoding="utf-8-sig", errors="replace") as fh:
-                head = [fh.readline() for _ in range(5)]
-        except OSError:
+            with target.open(
+                "r", encoding="utf-8-sig", errors="replace", newline=""
+            ) as fh:
+                reader = csv.reader(fh)
+                head_rows: List[List[str]] = []
+                for _ in range(5):
+                    row = next(reader, None)
+                    if row is None:
+                        break
+                    head_rows.append(row)
+        except (OSError, csv.Error):
             return "unknown"
-        first_cells = [line.split(",", 1)[0].strip().lower() for line in head]
+        first_cells = [(row[0].strip().lower() if row else "") for row in head_rows]
         if (
             len(first_cells) >= 3
             and first_cells[0] == "scorer"
@@ -457,7 +466,8 @@ def detect_pose_source_format(path: str | Path) -> str:
                 (first_cells[1] == "bodyparts" and first_cells[2] == "coords")
                 or (
                     len(first_cells) >= 4
-                    and first_cells[1] in ("individuals", "animals", "animal")
+                    and first_cells[1]
+                    in ("individuals", "individual", "animals", "animal")
                     and first_cells[2] == "bodyparts"
                     and first_cells[3] == "coords"
                 )
@@ -465,7 +475,7 @@ def detect_pose_source_format(path: str | Path) -> str:
         ):
             return "deeplabcut_csv"
         header_tokens = {
-            tok.strip().lower() for tok in (head[0].split(",") if head else [])
+            tok.strip().lower() for tok in (head_rows[0] if head_rows else [])
         }
         if {"frame_number", "instance_name"}.issubset(header_tokens) and (
             {"cx", "cy"}.issubset(header_tokens)

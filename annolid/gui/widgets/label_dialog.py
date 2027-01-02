@@ -8,6 +8,7 @@ from typing import Dict, Optional, Tuple
 from qtpy import QtCore, QtWidgets
 
 from annolid.annotation.shape_io import normalize_group_id
+from annolid.utils.zone_shapes import is_zone_shape_payload
 
 
 class AnnolidLabelDialog(QtWidgets.QDialog):
@@ -249,8 +250,9 @@ class AnnolidLabelDialog(QtWidgets.QDialog):
         ``(None, input_flags, input_group_id, input_description)``.
         """
         text = "" if text is None else str(text)
+        raw_flags_in = dict(flags or {})
         flags_in: Dict[str, bool] = {}
-        for key, value in dict(flags or {}).items():
+        for key, value in raw_flags_in.items():
             if isinstance(value, bool):
                 flags_in[str(key)] = value
 
@@ -268,7 +270,13 @@ class AnnolidLabelDialog(QtWidgets.QDialog):
             self.edit.blockSignals(False)
         self._filter_label_list(text)
         self._description.setText(str(description or ""))
-        inferred_zone = ("zone" in text.strip().lower()) or bool(flags_in.get("zone"))
+        inferred_zone = is_zone_shape_payload(
+            {
+                "label": text,
+                "flags": raw_flags_in,
+                "description": str(description or ""),
+            }
+        )
         self._zone_checkbox.setChecked(inferred_zone)
 
         normalized_group = normalize_group_id(group_id)
@@ -293,7 +301,11 @@ class AnnolidLabelDialog(QtWidgets.QDialog):
         out_group = (
             int(self._group_spin.value()) if self._group_enabled.isChecked() else None
         )
-        out_flags = self._get_flags()
+        if self._show_flags_active:
+            out_flags = self._get_flags()
+        else:
+            # Preserve existing non-zone boolean flags when the flags section is hidden.
+            out_flags = {k: v for k, v in flags_in.items() if str(k) != "zone"}
         label_implies_zone = "zone" in out_text.lower()
         is_zone_shape = self._zone_checkbox.isChecked() or label_implies_zone
         if is_zone_shape:

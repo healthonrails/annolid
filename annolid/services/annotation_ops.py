@@ -267,6 +267,11 @@ def _rewrite_ndjson_atomically(
                 os.fsync(destination.fileno())
             except OSError:
                 logger.debug("fsync unavailable for %s", temp_path, exc_info=True)
+        try:
+            mode = store_path.stat().st_mode & 0o777
+            os.chmod(temp_path, mode)
+        except OSError:
+            pass
         temp_path.replace(store_path)
         AnnotationStore.invalidate_cache(store_path)
         return written
@@ -322,11 +327,7 @@ def salvage_and_compact_store(
 
     needs_salvage = corrupt_count > 0 and salvage_corrupt
     min_req = max(0, int(min_redundant_lines))
-    needs_compact = (
-        redundant >= max(1, min_req)
-        or (min_req == 0 and is_unsorted)
-        or (sort_by_frame and redundant > 0)
-    )
+    needs_compact = redundant >= max(1, min_req) or (min_req == 0 and is_unsorted)
 
     if corrupt_count > 0 and not salvage_corrupt and not dry_run and needs_compact:
         raise AnnotationStoreError(
@@ -357,13 +358,12 @@ def salvage_and_compact_store(
         )
 
     backup_path: Optional[Path] = None
-    if backup:
-        backup_path = _create_timestamped_backup(path)
-
     store = AnnotationStore(path)
     if needs_salvage:
+        AnnotationStore.flush_active_buffers(path)
         with store._store_write_lock():
-            AnnotationStore.flush_active_buffers(path)
+            if backup:
+                backup_path = _create_timestamped_backup(path)
             (
                 total_lines,
                 unique_valid,
@@ -398,6 +398,9 @@ def salvage_and_compact_store(
             sort_by_frame=sort_by_frame,
             rewritten=True,
         )
+
+    if backup:
+        backup_path = _create_timestamped_backup(path)
 
     removed = store.compact(
         min_redundant_lines=min_req,
@@ -577,13 +580,15 @@ def load_run_frame_shapes(
                         cand,
                         exc_info=True,
                     )
+        canonical_store_checked = False
         if payload is None:
             canonical_store = path / f"{path.name}{STORE_SUFFIX}"
             if canonical_store.is_file():
+                canonical_store_checked = True
                 rec = AnnotationStore(canonical_store).get_frame_fast(frame_idx)
                 if isinstance(rec, dict):
                     payload = rec
-        if payload is None:
+        if payload is None and not canonical_store_checked:
             all_frames = _load_run_frames(path)
             payload = all_frames.get(frame_idx)
 
@@ -749,12 +754,15 @@ def _match_label_shapes(
     *,
     keypoint_sigma_px: float,
     compute_mask_iou: bool,
-) -> Tuple[List[float], List[float], List[float], List[float], int, int, int]:
+) -> Tuple[
+    List[float], List[float], List[float], List[float], List[float], int, int, int
+]:
     """Greedily match shapes for one label on one frame and compute spatial metrics."""
     bbox_ious: List[float] = []
     mask_ious: List[float] = []
     kp_dists: List[float] = []
     kp_oks_vals: List[float] = []
+    pair_agreements: List[float] = []
 
     candidates: List[
         Tuple[
@@ -787,18 +795,23 @@ def _match_label_shapes(
                 b_iou = _bbox_iou(box_a, box_b)
                 m_iou: Optional[float] = None
                 if compute_mask_iou and ta == "polygon" and tb == "polygon":
-                    m_iou = _polygon_mask_iou(sa["points"], sb["points"])
+                    # Disjoint bounding boxes have strictly zero mask overlap.
+                    if b_iou <= 0.0:
+                        m_iou = 0.0
+                    else:
+                        m_iou = _polygon_mask_iou(sa["points"], sb["points"])
                 score = m_iou if m_iou is not None else b_iou
                 candidates.append((score, i, j, b_iou, m_iou, None, None))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     used_a: set[int] = set()
     used_b: set[int] = set()
-    for _score, i, j, b_iou, m_iou, dist, oks in candidates:
+    for score, i, j, b_iou, m_iou, dist, oks in candidates:
         if i in used_a or j in used_b:
             continue
         used_a.add(i)
         used_b.add(j)
+        pair_agreements.append(score)
         if b_iou is not None:
             bbox_ious.append(b_iou)
         if m_iou is not None:
@@ -816,6 +829,7 @@ def _match_label_shapes(
         mask_ious,
         kp_dists,
         kp_oks_vals,
+        pair_agreements,
         matched,
         unmatched_a,
         unmatched_b,
@@ -981,6 +995,7 @@ def diff_annotation_runs(
                 m_ious,
                 k_dists,
                 k_oks,
+                p_agreements,
                 matched,
                 unmatched_a,
                 unmatched_b,
@@ -996,11 +1011,7 @@ def diff_annotation_runs(
             f_mask_ious.extend(m_ious)
             f_kp_dists.extend(k_dists)
             f_kp_oks.extend(k_oks)
-            if m_ious:
-                f_agreements.extend(m_ious)
-            elif b_ious:
-                f_agreements.extend(b_ious)
-            f_agreements.extend(k_oks)
+            f_agreements.extend(p_agreements)
 
             st = label_stats[lbl]
             st["matched"] += matched
@@ -1447,37 +1458,46 @@ def materialize_annotation_store(
         to_write.append((fnum, disk_frames[fnum]))
 
     backup_path: Optional[Path] = None
+    written_count = len(to_write) if dry_run else 0
     if not dry_run and to_write:
         target_store.parent.mkdir(parents=True, exist_ok=True)
-        if backup and target_store.is_file():
+        store_existed = target_store.is_file()
+        if backup and store_existed:
             backup_path = _create_timestamped_backup(target_store)
         store = AnnotationStore(target_store)
         total = len(to_write)
-        for idx, (fnum, payload) in enumerate(to_write, start=1):
-            if cancel_check is not None and cancel_check():
-                break
-            if progress_cb is not None and (idx == 1 or idx % 50 == 0 or idx == total):
-                progress_cb(
-                    int((idx / max(1, total)) * 90),
-                    f"Writing frame {fnum} to NDJSON ({idx}/{total})...",
-                )
-            store.put_frame(fnum, payload)
+        cancelled_write = False
+        with AnnotationStore.write_session(target_store, auto_compact=False):
+            for idx, (fnum, payload) in enumerate(to_write, start=1):
+                if cancel_check is not None and cancel_check():
+                    cancelled_write = True
+                    break
+                if progress_cb is not None and (
+                    idx == 1 or idx % 50 == 0 or idx == total
+                ):
+                    progress_cb(
+                        int((idx / max(1, total)) * 90),
+                        f"Writing frame {fnum} to NDJSON ({idx}/{total})...",
+                    )
+                store.put_frame(fnum, payload)
+                written_count += 1
         AnnotationStore.flush_active_buffers(target_store)
-        if sort_by_frame:
+        # Skip compaction if cancelled or if freshly created in sorted order.
+        if sort_by_frame and not cancelled_write and store_existed:
             store.compact(
                 min_redundant_lines=0,
                 min_redundant_ratio=0.0,
                 sort_by_frame=True,
             )
     if progress_cb is not None:
-        progress_cb(100, f"Synced {len(to_write)} frame(s) into NDJSON store.")
+        progress_cb(100, f"Synced {written_count} frame(s) into NDJSON store.")
     return MaterializeResult(
         direction="to-ndjson",
         source_path=str(src),
         output_path=str(target_store),
         dry_run=dry_run,
         frames_seen=len(disk_frames),
-        frames_written=len(to_write),
+        frames_written=written_count,
         frames_skipped=skipped,
         backup_path=str(backup_path) if backup_path is not None else None,
     )
@@ -1547,12 +1567,39 @@ class MergeResult:
         }
 
 
+def _canonical_json_token(value: Any) -> str:
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
 def _merge_shape_signature(shape: Mapping[str, Any]) -> Tuple[Any, ...]:
     label = str(shape.get("label") or "").strip()
     shape_type = str(shape.get("shape_type") or "polygon").strip().lower()
     group_id = shape.get("group_id")
     pts = tuple((round(x, 3), round(y, 3)) for x, y in _extract_points(shape))
-    return (label, shape_type, group_id, pts)
+    point_labels_raw = shape.get("point_labels")
+    point_labels = tuple(point_labels_raw) if isinstance(point_labels_raw, list) else ()
+    flags_tok = (
+        _canonical_json_token(shape.get("flags"))
+        if isinstance(shape.get("flags"), Mapping) and shape.get("flags")
+        else ""
+    )
+    mask_tok = _canonical_json_token(shape.get("mask"))
+    description = str(shape.get("description") or "")
+    return (
+        label,
+        shape_type,
+        group_id,
+        pts,
+        point_labels,
+        flags_tok,
+        mask_tok,
+        description,
+    )
 
 
 def _filter_payload_shapes(
@@ -1663,6 +1710,17 @@ def merge_annotation_runs(
             merged_frames[frame] = pb
         else:
             combined = dict(pa)
+            # Merge frame-level flags and otherData with run A taking precedence on key collision.
+            if isinstance(pb.get("flags"), Mapping):
+                merged_flags = dict(pb["flags"])
+                if isinstance(pa.get("flags"), Mapping):
+                    merged_flags.update(pa["flags"])
+                combined["flags"] = merged_flags
+            if isinstance(pb.get("otherData"), Mapping):
+                merged_other = dict(pb["otherData"])
+                if isinstance(pa.get("otherData"), Mapping):
+                    merged_other.update(pa["otherData"])
+                combined["otherData"] = merged_other
             seen = set(sigs_a)
             merged_shapes = list(pa["shapes"])
             for shp in pb["shapes"]:
@@ -1683,23 +1741,21 @@ def merge_annotation_runs(
         target_path = out
 
     backup_path: Optional[Path] = None
-    written = len(merged_frames)
+    written = len(merged_frames) if dry_run else 0
     if not dry_run:
         if fmt == "ndjson":
-            import os
             import uuid
 
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            if backup and target_path.is_file():
-                backup_path = _create_timestamped_backup(target_path)
             tmp_store_path = target_path.with_name(
                 f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
             )
             cancelled = False
+            staged_count = 0
             try:
                 tmp_store = AnnotationStore(tmp_store_path)
                 total = len(merged_frames)
-                with AnnotationStore.write_session(tmp_store_path):
+                with AnnotationStore.write_session(tmp_store_path, auto_compact=False):
                     for idx, (fnum, payload) in enumerate(
                         sorted(merged_frames.items()), start=1
                     ):
@@ -1714,16 +1770,34 @@ def merge_annotation_runs(
                                 f"Writing merged frame {fnum} ({idx}/{total})...",
                             )
                         tmp_store.put_frame(fnum, payload)
+                        staged_count += 1
                 AnnotationStore.flush_active_buffers(tmp_store_path)
                 if not cancelled:
                     if not tmp_store_path.exists():
                         tmp_store_path.write_bytes(b"")
+                    try:
+                        with tmp_store_path.open("rb+") as sync_fh:
+                            os.fsync(sync_fh.fileno())
+                    except OSError:
+                        logger.debug(
+                            "fsync unavailable for %s", tmp_store_path, exc_info=True
+                        )
                     target_store = AnnotationStore(target_path)
+                    AnnotationStore.flush_active_buffers(target_path)
                     with target_store._store_write_lock():
-                        AnnotationStore.flush_active_buffers(target_path)
+                        if backup and target_path.is_file():
+                            backup_path = _create_timestamped_backup(target_path)
+                        try:
+                            if target_path.is_file():
+                                os.chmod(
+                                    tmp_store_path, target_path.stat().st_mode & 0o777
+                                )
+                        except OSError:
+                            pass
                         os.replace(tmp_store_path, target_path)
-                        AnnotationStore._CACHE.pop(target_path.resolve(), None)
+                        AnnotationStore.invalidate_cache(target_path)
                     target_store.prewarm_index()
+                    written = staged_count
             finally:
                 if tmp_store_path.exists():
                     try:
@@ -1752,7 +1826,15 @@ def merge_annotation_runs(
                         40 + int((idx / max(1, total)) * 55),
                         f"Writing merged JSON frame {fnum} ({idx}/{total})...",
                     )
-                atomic_write_json(target_path / f"{prefix}_{fnum:09d}.json", payload)
+                out_payload = dict(payload)
+                other_data = out_payload.pop("otherData", None)
+                if isinstance(other_data, Mapping):
+                    for k, v in other_data.items():
+                        out_payload.setdefault(k, v)
+                atomic_write_json(
+                    target_path / f"{prefix}_{fnum:09d}.json", out_payload
+                )
+                written += 1
 
     if progress_cb is not None:
         progress_cb(100, f"Merged {written} frame(s) ({conflicted} conflict(s)).")

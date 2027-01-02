@@ -10,7 +10,6 @@ from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
 
-from annolid.utils.annotation_compat import utils as labelme_utils
 from annolid.utils.labelme_flags import sanitize_labelme_shape_dict
 
 CANONICAL_SHAPE_KEYS = frozenset(
@@ -77,11 +76,22 @@ def _encode_shape_mask(mask: Any) -> Optional[str]:
         return None
     if isinstance(mask, str):
         return mask
+    if isinstance(mask, (bytes, bytearray)):
+        if not mask:
+            return None
+        try:
+            return bytes(mask).decode("ascii")
+        except UnicodeDecodeError:
+            import base64
+
+            return base64.b64encode(bytes(mask)).decode("ascii")
     arr = np.asarray(mask)
     if arr.size == 0:
         return None
     if arr.ndim > 2:
-        arr = arr[..., 0]
+        arr = np.any(arr.astype(bool), axis=-1)
+    from annolid.utils.annotation_compat import utils as labelme_utils
+
     return labelme_utils.img_arr_to_b64(arr.astype(bool).astype(np.uint8))
 
 
@@ -91,12 +101,17 @@ def _decode_shape_mask(raw_mask: Any) -> Optional[np.ndarray]:
     if isinstance(raw_mask, np.ndarray):
         arr = raw_mask
         if arr.ndim > 2:
-            arr = arr[..., 0]
+            arr = np.any(arr.astype(bool), axis=-1)
         return arr.astype(bool)
     if isinstance(raw_mask, (str, bytes)):
         if not raw_mask:
             return None
-        return labelme_utils.img_b64_to_arr(raw_mask).astype(bool)
+        from annolid.utils.annotation_compat import utils as labelme_utils
+
+        decoded = labelme_utils.img_b64_to_arr(raw_mask)
+        if decoded.ndim > 2:
+            decoded = np.any(decoded.astype(bool), axis=-1)
+        return decoded.astype(bool)
     return None
 
 
@@ -113,11 +128,19 @@ def serialize_shape(
     Never mutates the input ``shape`` instance.
     """
     if isinstance(shape, Mapping):
-        data = dict(shape)
+        nested_other = shape.get("other_data")
+        if not isinstance(nested_other, Mapping):
+            nested_other = shape.get("otherData")
+        data = dict(nested_other) if isinstance(nested_other, Mapping) else {}
+        for k, v in shape.items():
+            if k not in ("other_data", "otherData"):
+                data[k] = v
         if "points" in data and data["points"] is not None:
             data["points"] = [serialize_point(pt) for pt in data["points"]]
         if "group_id" in data:
             data["group_id"] = normalize_group_id(data.get("group_id"))
+        if isinstance(data.get("flags"), Mapping):
+            data["flags"] = dict(data["flags"])
         shape_type = str(data.get("shape_type") or "polygon")
         is_mask_shape = shape_type.lower() == "mask"
         raw_mask = data.get("mask")

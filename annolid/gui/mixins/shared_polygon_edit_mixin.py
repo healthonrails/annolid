@@ -74,7 +74,7 @@ class SharedPolygonEditMixin:
                     epsilon,
                     point=point,
                 )
-            self._refresh_shared_topology_registry()
+                self._refresh_shared_topology_registry()
             self._shared_mark_polygon_shapes_manual([shape])
             if isinstance(result, str) and result:
                 registry = getattr(self, "_shared_topology_registry", None)
@@ -104,6 +104,12 @@ class SharedPolygonEditMixin:
         else:
             moved = False
             for shape in shapes_list:
+                if (
+                    shape.is_locked()
+                    if hasattr(shape, "is_locked")
+                    else bool(getattr(shape, "locked", False))
+                ):
+                    continue
                 try:
                     shape.moveBy(delta_point)
                     moved = True
@@ -113,7 +119,6 @@ class SharedPolygonEditMixin:
                 rebuild_polygon_topology(self._shared_polygon_shapes())
                 self._refresh_shared_topology_registry()
         if moved:
-            self._refresh_shared_topology_registry()
             self._shared_mark_polygon_shapes_manual(shapes_list)
             registry = getattr(self, "_shared_topology_registry", None)
             if isinstance(registry, SharedTopologyRegistry):
@@ -141,9 +146,10 @@ class SharedPolygonEditMixin:
             result = registry.insert_vertex_on_edge(shape, edge_index, point)
         else:
             result = insert_shared_vertex_on_edge(shape, edge_index, point, shapes)
+            if result is not None:
+                self._refresh_shared_topology_registry()
         if result is None:
             return False
-        self._refresh_shared_topology_registry()
         inserted_shapes = [candidate for candidate, _ in result.get("inserted", [])]
         self._shared_mark_polygon_shapes_manual(inserted_shapes)
         return result
@@ -155,9 +161,10 @@ class SharedPolygonEditMixin:
             result = registry.remove_vertex_at(shape, vertex_index)
         else:
             result = remove_shared_vertex_at(shape, vertex_index, shapes)
+            if result is not None:
+                self._refresh_shared_topology_registry()
         if result is None:
             return False
-        self._refresh_shared_topology_registry()
         removed_shapes = [candidate for candidate, _ in result.get("removed", [])]
         self._shared_mark_polygon_shapes_manual(removed_shapes)
         return True
@@ -172,7 +179,6 @@ class SharedPolygonEditMixin:
         result = registry.reshape_edge(shape, int(edge_index), delta)
         if result is None:
             return False
-        self._refresh_shared_topology_registry()
         affected = [candidate for candidate, _ in result.get("occurrences", [])]
         self._shared_mark_polygon_shapes_manual(affected)
         return True

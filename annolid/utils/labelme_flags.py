@@ -3,13 +3,18 @@ from __future__ import annotations
 from typing import Any, Dict, Optional, Tuple
 
 
-def _parse_bool(value: Any) -> Optional[bool]:
+def _is_bool_scalar(value: Any) -> bool:
     if isinstance(value, bool):
-        return value
+        return True
+    val_type = type(value)
+    return val_type.__module__ == "numpy" and val_type.__name__ in ("bool", "bool_")
+
+
+def _parse_bool(value: Any) -> Optional[bool]:
+    if _is_bool_scalar(value):
+        return bool(value)
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
-    if isinstance(value, float) and value in (0.0, 1.0):
-        return bool(int(value))
     if isinstance(value, str):
         text = value.strip().lower()
         if text in ("true", "1", "yes", "y", "on"):
@@ -89,8 +94,8 @@ def sanitize_labelme_shape_dict(shape_data: Any) -> Any:
         name = str(key).strip() if key is not None else ""
         if not name:
             continue
-        if isinstance(value, bool):
-            safe_flags[name] = value
+        if _is_bool_scalar(value):
+            safe_flags[name] = bool(value)
         else:
             moved_meta[name] = value
 
@@ -116,8 +121,8 @@ def sanitize_labelme_shape_dict(shape_data: Any) -> Any:
             if not isinstance(meta, dict):
                 meta = {}
                 shape_data["annolid_meta"] = meta
-            meta.setdefault(key, value)
+            meta[key] = value
         else:
-            shape_data.setdefault(key, value)
+            shape_data[key] = value
 
     return shape_data

@@ -289,19 +289,32 @@ def shape_to_zone_payload(
 
 
 def zone_payload_to_shape(payload: Mapping[str, Any]) -> Shape:
+    shape_type = str(payload.get("shape_type") or "polygon")
     shape = Shape(
         label=str(payload.get("label") or "").strip(),
-        shape_type=str(payload.get("shape_type") or "polygon"),
+        shape_type=shape_type,
         flags=dict(payload.get("flags") or {}),
         description=str(payload.get("description") or "").strip(),
         group_id=payload.get("group_id"),
         visible=bool(payload.get("visible", True)),
+        locked=bool(payload.get("locked", False)),
     )
     points = payload.get("points") or []
     shape.points = []
     for point in points:
         if isinstance(point, (list, tuple)) and len(point) >= 2:
             shape.points.append(QtCore.QPointF(float(point[0]), float(point[1])))
+    raw_point_labels = list(payload.get("point_labels") or [])
+    if raw_point_labels:
+        normalized_labels = [int(v) for v in raw_point_labels]
+        if len(normalized_labels) < len(shape.points):
+            normalized_labels.extend([1] * (len(shape.points) - len(normalized_labels)))
+        shape.point_labels = normalized_labels[: len(shape.points)]
+        shape._has_explicit_point_labels = True
+    else:
+        shape.point_labels = [1] * len(shape.points)
+    if shape_type.strip().lower() not in {"line", "linestrip", "points"}:
+        shape.close()
     zone_spec = normalize_zone_shape(payload)
     apply_zone_shape_style(shape, zone_kind=zone_spec.zone_kind)
     shape.other_data = dict(payload.get("other_data") or {})

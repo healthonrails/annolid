@@ -34,6 +34,7 @@ class BatchRelabelDialog(QtWidgets.QDialog):
 
         self._owns_manager = task_manager is None
         self._task_manager = task_manager or BackgroundTaskManager(self)
+        self._manager_shutdown = False
         self._active_task_id: Optional[str] = None
         self._last_result: Optional[BatchRelabelResult] = None
         self._closed = False
@@ -268,6 +269,8 @@ class BatchRelabelDialog(QtWidgets.QDialog):
                 moved = int(after_counts.get(old, 0))
                 after_counts[new] = int(after_counts.get(new, 0)) + moved
                 after_counts[old] = 0
+            elif cancel_event.is_set():
+                after_counts = dict(before_counts)
             else:
                 after_counts = collect_label_counts(
                     root=root,
@@ -311,7 +314,16 @@ class BatchRelabelDialog(QtWidgets.QDialog):
                     QtWidgets.QMessageBox.No,
                 )
                 if answer == QtWidgets.QMessageBox.Yes:
-                    self.start_relabel(dry_run=False, prompt_apply_after_preview=False)
+                    QtCore.QTimer.singleShot(
+                        0,
+                        lambda: (
+                            None
+                            if self._closed
+                            else self.start_relabel(
+                                dry_run=False, prompt_apply_after_preview=False
+                            )
+                        ),
+                    )
             elif not dry_run:
                 QtWidgets.QMessageBox.information(
                     self,
@@ -328,10 +340,28 @@ class BatchRelabelDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("Ignored BatchRelabelDialog error after teardown.")
 
-        def _on_finished(_rec) -> None:
+        def _on_finished(rec) -> None:
+            rec_id = getattr(rec, "task_id", None)
+            if (
+                rec_id is not None
+                and self._active_task_id is not None
+                and rec_id != self._active_task_id
+            ):
+                return
             self._active_task_id = None
             if not self._closed:
+                if getattr(rec, "status", None) == "cancelled":
+                    try:
+                        self.status_label.setText("Batch rename cancelled.")
+                    except RuntimeError:
+                        logger.debug(
+                            "Ignored BatchRelabelDialog cancel status after teardown."
+                        )
                 self._set_running_state(False)
+
+        if self._owns_manager and self._manager_shutdown:
+            self._task_manager = BackgroundTaskManager(self)
+            self._manager_shutdown = False
 
         self._active_task_id = self._task_manager.submit(
             title,
@@ -352,6 +382,9 @@ class BatchRelabelDialog(QtWidgets.QDialog):
 
     def showEvent(self, event: QtCore.QEvent) -> None:
         self._closed = False
+        if self._owns_manager and self._manager_shutdown:
+            self._task_manager = BackgroundTaskManager(self)
+            self._manager_shutdown = False
         super().showEvent(event)
 
     def _cleanup_on_close(self) -> None:
@@ -359,8 +392,9 @@ class BatchRelabelDialog(QtWidgets.QDialog):
         if self._active_task_id:
             self._task_manager.cancel(self._active_task_id)
             self._active_task_id = None
-        if self._owns_manager:
+        if self._owns_manager and not self._manager_shutdown:
             self._task_manager.shutdown(wait_ms=1000)
+            self._manager_shutdown = True
 
     def done(self, result: int) -> None:
         self._cleanup_on_close()

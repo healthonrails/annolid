@@ -1032,9 +1032,14 @@ def folder_has_body_part_annotations(
 
     def _json_file_has_parts(jf: Path) -> bool:
         try:
-            payload = json.loads(jf.read_text(encoding="utf-8"))
+            from annolid.utils.annotation_store import load_labelme_json
+
+            payload = load_labelme_json(jf)
         except Exception:
-            return False
+            try:
+                payload = json.loads(jf.read_text(encoding="utf-8"))
+            except Exception:
+                return False
         if not isinstance(payload, Mapping):
             return False
         shapes = payload.get("shapes")
@@ -1071,11 +1076,12 @@ def folder_has_body_part_annotations(
         if _json_file_has_parts(jf):
             return True
 
-    # 3. Probe evenly spaced frames in AnnotationStore when present
+    # 3. Probe evenly spaced frames across all sibling AnnotationStores when present
     try:
         from annolid.utils.annotation_store import (
             AnnotationStore,
             AnnotationStoreError,
+            iter_annotation_stores_in_dir,
         )
     except ImportError:
         logger.debug(
@@ -1084,12 +1090,14 @@ def folder_has_body_part_annotations(
             exc_info=True,
         )
     else:
-        try:
-            store = AnnotationStore.for_frame_path(
-                folder / f"{folder.name}_000000000.json"
-            )
-            if store.store_path.is_file():
-                frame_nums = sorted(int(f) for f in store.iter_frames())
+        for store_path in iter_annotation_stores_in_dir(folder, recursive=False):
+            try:
+                store = AnnotationStore(store_path)
+                frame_nums = (
+                    sorted(int(f) for f in store.iter_frame_numbers_fast())
+                    if hasattr(store, "iter_frame_numbers_fast")
+                    else sorted(int(f) for f in store.iter_frames())
+                )
                 if len(frame_nums) <= probe_budget:
                     sampled_frames = frame_nums
                 else:
@@ -1106,18 +1114,18 @@ def folder_has_body_part_annotations(
                         frame_nums[min(i, len(frame_nums) - 1)] for i in idxs
                     ]
                 for frame_no in sampled_frames:
-                    rec = store.get_frame(int(frame_no))
+                    rec = store.get_frame_fast(int(frame_no))
                     shapes = rec.get("shapes") if isinstance(rec, Mapping) else None
                     if isinstance(shapes, list) and has_body_part_polygon_annotations(
                         shapes
                     ):
                         return True
-        except (AnnotationStoreError, OSError, ValueError, TypeError):
-            logger.debug(
-                "Failed to probe AnnotationStore for body-part polygons in %s",
-                folder,
-                exc_info=True,
-            )
+            except (AnnotationStoreError, OSError, ValueError, TypeError):
+                logger.debug(
+                    "Failed to probe AnnotationStore %s for body-part polygons",
+                    store_path,
+                    exc_info=True,
+                )
     return False
 
 
@@ -1364,6 +1372,7 @@ def prepare_cutie_seed_hierarchy(
                 image_hw,
                 shape.get("points") or [],
                 shape_type=shape.get("shape_type", "polygon"),
+                mask=shape.get("mask"),
             ),
             dtype=bool,
         )

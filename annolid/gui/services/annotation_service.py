@@ -6,8 +6,10 @@ Handles annotation file operations, validation, and format conversion.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Union
 
@@ -135,7 +137,7 @@ class AnnotationService:
             return {}
 
         try:
-            merged = annotations_list[0].copy()
+            merged = copy.deepcopy(annotations_list[0])
 
             for annotation in annotations_list[1:]:
                 if merge_strategy == "combine":
@@ -311,8 +313,18 @@ class AnnotationService:
         yolo_lines = []
 
         # Get image dimensions
-        img_width = labelme_data.get("imageWidth", 1)
-        img_height = labelme_data.get("imageHeight", 1)
+        try:
+            img_width = float(labelme_data.get("imageWidth", 0) or 0)
+            img_height = float(labelme_data.get("imageHeight", 0) or 0)
+        except (TypeError, ValueError):
+            return yolo_lines
+        if (
+            not math.isfinite(img_width)
+            or not math.isfinite(img_height)
+            or img_width <= 0.0
+            or img_height <= 0.0
+        ):
+            return yolo_lines
 
         if "shapes" in labelme_data:
             for shape in labelme_data["shapes"]:
@@ -320,13 +332,15 @@ class AnnotationService:
                     points = shape.get("points", [])
                     if len(points) == 2:
                         # Convert to YOLO format: class_id center_x center_y width height (normalized)
-                        x1, y1 = points[0]
-                        x2, y2 = points[1]
+                        x1, y1 = float(points[0][0]), float(points[0][1])
+                        x2, y2 = float(points[1][0]), float(points[1][1])
+                        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+                            continue
 
-                        center_x = ((x1 + x2) / 2) / img_width
-                        center_y = ((y1 + y2) / 2) / img_height
-                        width = (x2 - x1) / img_width
-                        height = (y2 - y1) / img_height
+                        center_x = ((x1 + x2) / 2.0) / img_width
+                        center_y = ((y1 + y2) / 2.0) / img_height
+                        width = abs(x2 - x1) / img_width
+                        height = abs(y2 - y1) / img_height
 
                         yolo_line = "0 %.6f %.6f %.6f %.6f" % (
                             center_x,
@@ -358,7 +372,7 @@ class AnnotationService:
         if "shapes" in annotation:
             if "shapes" not in merged:
                 merged["shapes"] = []
-            merged["shapes"].extend(annotation["shapes"])
+            merged["shapes"].extend(copy.deepcopy(annotation["shapes"]))
 
     def _merge_union_strategy(
         self, merged: Dict[str, Any], annotation: Dict[str, Any]

@@ -21,7 +21,7 @@ class LabelProcessor:
         """
         self.data = self.load_label_json(label_json_file)
         self.image_size = self.get_image_size(self.data)
-        self.shapes = self.filter_shapes(self.data.get("shapes", []))
+        self.shapes = self.filter_shapes(self.data.get("shapes") or [])
         self.label_name_to_value = self.generate_label_mapping(self.shapes)
         self.id_to_label_mapping = {v: k for k, v in self.label_name_to_value.items()}
 
@@ -54,28 +54,42 @@ class LabelProcessor:
         return bool(_ZONE_WORD_RE.search(label_text) or _ZONE_WORD_RE.search(desc_text))
 
     @staticmethod
-    def filter_shapes(shapes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Filter out zone shapes using canonical zone detection."""
+    def filter_shapes(shapes: List[Dict[str, Any]] | None) -> List[Dict[str, Any]]:
+        """Filter out non-dict entries and zone shapes using canonical zone detection."""
+        if not isinstance(shapes, list):
+            return []
         return [
             shape
             for shape in shapes
-            if not LabelProcessor._is_excluded_zone_shape(shape)
+            if isinstance(shape, dict)
+            and not LabelProcessor._is_excluded_zone_shape(shape)
         ]
 
     @staticmethod
     def generate_label_mapping(shapes: List[Dict[str, Any]]) -> Dict[str, int]:
         """Generate a dictionary mapping label names to unique integer values."""
         label_name_to_value = {"_background_": 0}
-        for shape in sorted(shapes, key=lambda x: x["label"]):
-            label_name = shape["label"]
-            if label_name not in label_name_to_value:
+        valid_shapes = [s for s in (shapes or []) if isinstance(s, dict)]
+        for shape in sorted(valid_shapes, key=lambda x: str(x.get("label") or "")):
+            label_name = str(shape.get("label") or "")
+            if label_name and label_name not in label_name_to_value:
                 label_name_to_value[label_name] = len(label_name_to_value)
         return label_name_to_value
 
     @staticmethod
     def get_image_size(data: Dict[str, Any]) -> Tuple[int, int]:
         """Extract image size (height, width) from the JSON data."""
-        return data.get("imageHeight", 0), data.get("imageWidth", 0)
+        raw_h = data.get("imageHeight")
+        raw_w = data.get("imageWidth")
+        try:
+            h = max(0, int(raw_h)) if raw_h is not None else 0
+        except (TypeError, ValueError):
+            h = 0
+        try:
+            w = max(0, int(raw_w)) if raw_w is not None else 0
+        except (TypeError, ValueError):
+            w = 0
+        return h, w
 
     def get_mask(self, shape) -> Any:
         """Generate and return the binary mask using the stored shapes and label mapping."""
@@ -118,7 +132,16 @@ class LabelProcessor:
                     )
                     continue
             if shape_type == "rectangle":
-                points = self.convert_rectangle_to_points(points)
+                if not isinstance(points, list) or len(points) < 2:
+                    logger.warning(
+                        "Skipping rectangle with <2 points for label '%s'", label
+                    )
+                    continue
+                try:
+                    points = self.convert_rectangle_to_points(points)
+                except (IndexError, TypeError, ValueError):
+                    logger.warning("Skipping malformed rectangle for label '%s'", label)
+                    continue
                 shape_type = "box"
             elif shape_type == "polygon":
                 if len(points) < 3:

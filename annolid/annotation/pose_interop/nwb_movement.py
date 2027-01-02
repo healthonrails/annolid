@@ -20,7 +20,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
@@ -54,11 +56,29 @@ class MovementNWBExportError(ValueError):
     """Raised when pose data cannot be exported to movement or NWB format."""
 
 
+def _make_unique_hdf5_name(raw: Any, fallback: str, used: set[str]) -> str:
+    base = str(raw or "").replace("/", "_").replace("\\", "_").strip() or fallback
+    cand = base
+    idx = 2
+    while cand in used:
+        cand = f"{base}_{idx}"
+        idx += 1
+    used.add(cand)
+    return cand
+
+
 def _resolve_canonical_axes(
     dataset: PoseDataset,
 ) -> Tuple[List[int], List[str], List[str]]:
     if not dataset.frames:
         raise MovementNWBExportError("PoseDataset contains no frames to export.")
+
+    used_vids = sorted({int(f.video_index) for f in dataset.frames})
+    if len(used_vids) > 1:
+        raise MovementNWBExportError(
+            "Cannot export a multi-video PoseDataset to a single movement/NWB time axis "
+            f"(found video indices {used_vids}). Filter to a single video_index first."
+        )
 
     frame_indices = sorted({int(f.frame_index) for f in dataset.frames})
     keypoints = dataset.resolved_keypoints()
@@ -130,18 +150,23 @@ def build_movement_arrays(
                 k_idx = k_to_pos.get(kp_name)
                 if k_idx is None or not pt.is_valid:
                     continue
-                px, py = float(pt.x), float(pt.y)
-                if plan_cal is not None:
-                    wx, wy = plan_cal.project_points([px], [py])
-                    px, py = float(wx[0]), float(wy[0])
-                pos[t_idx, 0, k_idx, i_idx] = px
-                pos[t_idx, 1, k_idx, i_idx] = py
+                pos[t_idx, 0, k_idx, i_idx] = float(pt.x)
+                pos[t_idx, 1, k_idx, i_idx] = float(pt.y)
                 sc = (
                     float(pt.score)
                     if pt.score is not None and math.isfinite(float(pt.score))
                     else 1.0
                 )
                 conf[t_idx, k_idx, i_idx] = sc
+
+    if plan_cal is not None:
+        xs_view = pos[:, 0, :, :]
+        ys_view = pos[:, 1, :, :]
+        finite_xy = np.isfinite(xs_view) & np.isfinite(ys_view)
+        if np.any(finite_xy):
+            wx, wy = plan_cal.project_points(xs_view[finite_xy], ys_view[finite_xy])
+            xs_view[finite_xy] = np.asarray(wx, dtype=np.float64)
+            ys_view[finite_xy] = np.asarray(wy, dtype=np.float64)
 
     return {
         "position": pos,
@@ -215,7 +240,17 @@ def export_pose_to_movement(
             },
             attrs=bundle["attrs"],
         )
-        ds.to_netcdf(str(dst))
+        fd, tmp_raw = tempfile.mkstemp(
+            prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent)
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_raw)
+        try:
+            ds.to_netcdf(str(tmp_path))
+            os.replace(tmp_path, dst)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return {
             "format": "movement_netcdf",
             "output_path": str(dst),
@@ -226,13 +261,25 @@ def export_pose_to_movement(
     # Lean zero-extra .npz + .json sidecar schema
     npz_path = dst if dst.suffix.lower() == ".npz" else dst.with_suffix(".npz")
     meta_path = npz_path.with_suffix(".json")
-    np.savez_compressed(
-        npz_path,
-        position=bundle["position"],
-        confidence=bundle["confidence"],
-        time=bundle["coords"]["time"],
-        frame_index=bundle["coords"]["frame_index"],
+    fd, tmp_raw = tempfile.mkstemp(
+        prefix=f".{npz_path.name}.", suffix=".tmp", dir=str(npz_path.parent)
     )
+    tmp_path = Path(tmp_raw)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.savez_compressed(
+                fh,
+                position=bundle["position"],
+                confidence=bundle["confidence"],
+                time=bundle["coords"]["time"],
+                frame_index=bundle["coords"]["frame_index"],
+            )
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, npz_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     meta_payload = {
         "schema": "annolid_movement_bundle/v1",
         "npz_path": str(npz_path.name),
@@ -387,9 +434,14 @@ def export_pose_to_nwb(
         external_streams=external_streams,
     )
     try:
-        from ndx_pose import PoseEstimation, PoseEstimationSeries, Skeleton
+        import ndx_pose
         from pynwb import NWBFile, NWBHDF5IO, TimeSeries
         from pynwb.epoch import TimeIntervals
+
+        PoseEstimation = ndx_pose.PoseEstimation
+        PoseEstimationSeries = ndx_pose.PoseEstimationSeries
+        Skeleton = ndx_pose.Skeleton
+        Skeletons = getattr(ndx_pose, "Skeletons", None)
     except ImportError as exc:
         raise ImportError(
             "Writing .nwb files requires optional packages 'pynwb' and 'ndx-pose'. "
@@ -420,13 +472,16 @@ def export_pose_to_nwb(
     pos = np.asarray(spec["position"], dtype=np.float64)
     conf = np.asarray(spec["confidence"], dtype=np.float64)
 
+    used_mod_names: set[str] = set()
+    used_ind_names: set[str] = set()
+    created_skeletons: List[Any] = []
     for ind_idx, ind_name in enumerate(spec["individuals"]):
-        safe_ind_name = (
-            str(ind_name).replace("/", "_").replace("\\", "_").strip()
-            or f"ind_{ind_idx}"
+        safe_ind_name = _make_unique_hdf5_name(
+            ind_name, f"ind_{ind_idx}", used_ind_names
         )
+        used_node_names: set[str] = set()
         safe_nodes = [
-            str(n).replace("/", "_").replace("\\", "_").strip() or f"kp_{i}"
+            _make_unique_hdf5_name(n, f"kp_{i}", used_node_names)
             for i, n in enumerate(nodes)
         ]
         skel = Skeleton(
@@ -434,6 +489,7 @@ def export_pose_to_nwb(
             nodes=safe_nodes,
             edges=edges_arr,
         )
+        created_skeletons.append(skel)
         series_list = []
         for kp_idx, kp_name in enumerate(safe_nodes):
             xy = np.column_stack(
@@ -452,8 +508,13 @@ def export_pose_to_nwb(
                     confidence_definition="Annolid tracker/detector confidence",
                 )
             )
+        pe_name = _make_unique_hdf5_name(
+            f"PoseEstimation_{safe_ind_name}",
+            f"PoseEstimation_ind_{ind_idx}",
+            used_mod_names,
+        )
         pe = PoseEstimation(
-            name=f"PoseEstimation_{safe_ind_name}",
+            name=pe_name,
             pose_estimation_series=series_list,
             skeleton=skel,
             description=f"Annolid pose tracks for {safe_ind_name}",
@@ -462,9 +523,18 @@ def export_pose_to_nwb(
         )
         beh_mod.add(pe)
 
+    if Skeletons is not None and created_skeletons:
+        skel_container_name = _make_unique_hdf5_name(
+            "Skeletons", "Skeletons", used_mod_names
+        )
+        beh_mod.add(Skeletons(name=skel_container_name, skeletons=created_skeletons))
+
     if spec["behavior_intervals"]:
+        ethogram_name = _make_unique_hdf5_name(
+            "behavior_ethogram", "behavior_ethogram", used_mod_names
+        )
         ti = TimeIntervals(
-            name="behavior_ethogram",
+            name=ethogram_name,
             description="Behavior bouts exported from Annolid",
         )
         ti.add_column(name="subject", description="Tracked animal subject")
@@ -478,10 +548,13 @@ def export_pose_to_nwb(
             )
         beh_mod.add(ti)
 
-    for ts_spec in spec.get("external_timeseries") or ():
+    for ts_idx, ts_spec in enumerate(spec.get("external_timeseries") or ()):
+        ts_name = _make_unique_hdf5_name(
+            ts_spec.get("name"), f"external_stream_{ts_idx + 1}", used_mod_names
+        )
         beh_mod.add(
             TimeSeries(
-                name=str(ts_spec["name"]),
+                name=ts_name,
                 data=np.asarray(ts_spec["values"], dtype=np.float64),
                 unit=str(ts_spec.get("unit") or "a.u."),
                 timestamps=np.asarray(ts_spec["timestamps_s"], dtype=np.float64),
@@ -489,8 +562,18 @@ def export_pose_to_nwb(
             )
         )
 
-    with NWBHDF5IO(str(dst), "w") as io_fh:
-        io_fh.write(nwbfile)
+    fd, tmp_raw = tempfile.mkstemp(
+        prefix=f".{dst.name}.", suffix=".tmp.nwb", dir=str(dst.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_raw)
+    try:
+        with NWBHDF5IO(str(tmp_path), "w") as io_fh:
+            io_fh.write(nwbfile)
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     return {
         "format": "nwb_ndx_pose",
@@ -611,22 +694,43 @@ def import_pose_and_intervals_from_nwb(
                 f"Processing module '{processing_module}' not found in {src}."
             )
 
+        def _decode_name(raw: Any) -> str:
+            if isinstance(raw, (bytes, bytearray, np.bytes_)):
+                return bytes(raw).decode("utf-8", errors="replace")
+            return str(raw)
+
+        def _clean_text_cell(val: Any, default: str) -> str:
+            if val is None:
+                return default
+            if isinstance(val, (float, np.floating)) and not math.isfinite(float(val)):
+                return default
+            text = _decode_name(val).strip()
+            if not text or text.lower() in {"nan", "none", "<na>"}:
+                return default
+            return text
+
         individuals: List[str] = []
         nodes: List[str] = []
         edges_list: List[List[int]] = []
-        time_s: Optional[np.ndarray] = None
-        per_ind_series: List[Dict[str, Tuple[np.ndarray, np.ndarray]]] = []
+        per_ind_series: List[
+            Dict[str, Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]
+        ] = []
         space_unit = "pixels"
         intervals_out: List[Dict[str, Any]] = []
 
         for obj_name, obj in mod.data_interfaces.items():
             cls_name = type(obj).__name__
             if cls_name == "PoseEstimation":
-                ind_name = str(obj_name).replace("PoseEstimation_", "") or obj_name
+                decoded_obj_name = _decode_name(obj_name)
+                ind_name = (
+                    decoded_obj_name.removeprefix("PoseEstimation_") or decoded_obj_name
+                )
                 individuals.append(ind_name)
-                series_map: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+                series_map: Dict[
+                    str, Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]
+                ] = {}
                 if hasattr(obj, "skeleton") and obj.skeleton is not None:
-                    skel_nodes = [str(n) for n in obj.skeleton.nodes[:]]
+                    skel_nodes = [_decode_name(n) for n in obj.skeleton.nodes[:]]
                     if not nodes:
                         nodes = skel_nodes
                         if getattr(obj.skeleton, "edges", None) is not None:
@@ -634,59 +738,151 @@ def import_pose_and_intervals_from_nwb(
                                 [int(e[0]), int(e[1])] for e in obj.skeleton.edges[:]
                             ]
                 for s_name, series in obj.pose_estimation_series.items():
+                    kp_key = _decode_name(s_name)
                     data = np.asarray(series.data[:], dtype=np.float64)
+                    if data.ndim != 2 or data.shape[1] < 2:
+                        continue
                     conf_raw = (
-                        np.asarray(series.confidence[:], dtype=np.float64)
+                        np.asarray(series.confidence[:], dtype=np.float64).ravel()
                         if getattr(series, "confidence", None) is not None
                         else np.full(data.shape[0], np.nan, dtype=np.float64)
                     )
-                    if time_s is None:
-                        if getattr(series, "timestamps", None) is not None:
-                            time_s = np.asarray(series.timestamps[:], dtype=np.float64)
-                        elif (
-                            getattr(series, "rate", None) is not None
-                            and float(series.rate) > 0.0
-                        ):
-                            t0 = float(getattr(series, "starting_time", 0.0) or 0.0)
-                            rate = float(series.rate)
-                            time_s = (
-                                t0 + np.arange(data.shape[0], dtype=np.float64) / rate
-                            )
+                    series_ts: Optional[np.ndarray] = None
+                    if getattr(series, "timestamps", None) is not None:
+                        series_ts = np.asarray(
+                            series.timestamps[:], dtype=np.float64
+                        ).ravel()
+                    elif (
+                        getattr(series, "rate", None) is not None
+                        and float(series.rate) > 0.0
+                    ):
+                        t0 = float(getattr(series, "starting_time", 0.0) or 0.0)
+                        rate = float(series.rate)
+                        series_ts = (
+                            t0 + np.arange(data.shape[0], dtype=np.float64) / rate
+                        )
                     if getattr(series, "unit", None):
-                        space_unit = str(series.unit)
-                    if s_name not in nodes:
-                        nodes.append(str(s_name))
-                    series_map[str(s_name)] = (data, conf_raw)
+                        space_unit = _decode_name(series.unit)
+                    if kp_key not in nodes:
+                        nodes.append(kp_key)
+                    series_map[kp_key] = (data, conf_raw, series_ts)
                 per_ind_series.append(series_map)
             elif cls_name == "TimeIntervals":
                 df_ti = obj.to_dataframe()
+                if df_ti is None or df_ti.empty:
+                    continue
                 for _, row in df_ti.iterrows():
+                    raw_start = row.get("start_time", 0.0)
+                    raw_stop = row.get("stop_time", 0.0)
+                    try:
+                        start_f = float(raw_start)
+                        stop_f = float(raw_stop)
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(start_f) and math.isfinite(stop_f)):
+                        continue
+                    raw_beh = row.get("behavior")
+                    if raw_beh is None or (
+                        isinstance(raw_beh, (float, np.floating))
+                        and not math.isfinite(float(raw_beh))
+                    ):
+                        raw_beh = row.get("label")
                     intervals_out.append(
                         {
-                            "start_time": float(row.get("start_time", 0.0)),
-                            "stop_time": float(row.get("stop_time", 0.0)),
-                            "subject": str(row.get("subject", "Subject 1")),
-                            "behavior": str(
-                                row.get("behavior", row.get("label", "event"))
+                            "start_time": start_f,
+                            "stop_time": stop_f,
+                            "subject": _clean_text_cell(
+                                row.get("subject"), "Subject 1"
                             ),
+                            "behavior": _clean_text_cell(raw_beh, "event"),
                         }
                     )
 
-        n_t = int(time_s.size) if time_s is not None else 0
-        if n_t == 0 and per_ind_series:
-            for smap in per_ind_series:
-                for arr, _c in smap.values():
-                    n_t = max(n_t, int(arr.shape[0]))
+        # Build a unified time axis across all individuals/series using tolerance
+        # clustering (1e-6 s) so starting_time+rate and explicit timestamps align
+        # without float rounding-boundary splits.
+        ts_merge_tol = 1e-6
+        all_ts_arrays: List[np.ndarray] = []
+        max_len = 0
+        for smap in per_ind_series:
+            for xy, _sc, s_ts in smap.values():
+                max_len = max(max_len, int(xy.shape[0]))
+                if s_ts is not None and s_ts.size > 0:
+                    all_ts_arrays.append(s_ts)
+
+        unified_ts: Optional[np.ndarray] = None
+        same_ts = False
+        if all_ts_arrays:
+            first_ts = all_ts_arrays[0]
+            same_ts = all(
+                arr.shape == first_ts.shape
+                and np.allclose(
+                    arr, first_ts, rtol=0.0, atol=ts_merge_tol, equal_nan=True
+                )
+                for arr in all_ts_arrays[1:]
+            )
+            if same_ts:
+                unified_ts = first_ts
+            else:
+                finite_ts = [arr[np.isfinite(arr)] for arr in all_ts_arrays]
+                concat = (
+                    np.concatenate(finite_ts)
+                    if finite_ts
+                    else np.array([], dtype=np.float64)
+                )
+                if concat.size > 0:
+                    sorted_ts = np.sort(concat)
+                    keep = np.ones(sorted_ts.size, dtype=bool)
+                    if sorted_ts.size > 1:
+                        keep[1:] = np.diff(sorted_ts) > ts_merge_tol
+                    unified_ts = sorted_ts[keep]
+
+        n_t = int(unified_ts.size) if unified_ts is not None else max_len
         pos = np.full((n_t, 2, len(nodes), len(individuals)), np.nan, dtype=np.float64)
         conf = np.full((n_t, len(nodes), len(individuals)), np.nan, dtype=np.float64)
         for ind_i, smap in enumerate(per_ind_series):
             for kp_i, kp_name in enumerate(nodes):
-                if kp_name in smap:
-                    xy, sc = smap[kp_name]
-                    m = min(n_t, xy.shape[0])
+                if kp_name not in smap:
+                    continue
+                xy, sc, s_ts = smap[kp_name]
+                if (
+                    not same_ts
+                    and unified_ts is not None
+                    and unified_ts.size > 0
+                    and s_ts is not None
+                ):
+                    m = min(int(xy.shape[0]), int(s_ts.size))
+                    if m > 0:
+                        sub_ts = s_ts[:m]
+                        src_indices = np.nonzero(np.isfinite(sub_ts))[0]
+                        if src_indices.size > 0:
+                            vals = sub_ts[src_indices]
+                            right_idx = np.searchsorted(unified_ts, vals, side="left")
+                            right_clipped = np.minimum(right_idx, unified_ts.size - 1)
+                            left_clipped = np.maximum(right_idx - 1, 0)
+                            d_right = np.abs(unified_ts[right_clipped] - vals)
+                            d_left = np.abs(unified_ts[left_clipped] - vals)
+                            use_left = d_left < d_right
+                            dst_indices = np.where(
+                                use_left, left_clipped, right_clipped
+                            )
+                            best_dist = np.where(use_left, d_left, d_right)
+                            ok = best_dist <= ts_merge_tol
+                            if np.any(ok):
+                                s_ok = src_indices[ok]
+                                d_ok = dst_indices[ok]
+                                pos[d_ok, 0, kp_i, ind_i] = xy[s_ok, 0]
+                                pos[d_ok, 1, kp_i, ind_i] = xy[s_ok, 1]
+                                if sc.shape[0] > 0:
+                                    sc_ok = s_ok < sc.shape[0]
+                                    if np.any(sc_ok):
+                                        conf[d_ok[sc_ok], kp_i, ind_i] = sc[s_ok[sc_ok]]
+                else:
+                    m = min(n_t, int(xy.shape[0]))
                     pos[:m, 0, kp_i, ind_i] = xy[:m, 0]
                     pos[:m, 1, kp_i, ind_i] = xy[:m, 1]
-                    conf[:m, kp_i, ind_i] = sc[:m]
+                    mc = min(m, int(sc.shape[0]))
+                    conf[:mc, kp_i, ind_i] = sc[:mc]
 
         spec = {
             "identifier": getattr(nwbfile, "identifier", src.stem),
@@ -696,7 +892,9 @@ def import_pose_and_intervals_from_nwb(
             "skeleton": {"nodes": nodes, "edges": edges_list},
             "individuals": individuals,
             "frames": list(range(n_t)),
-            "time_s": time_s.tolist() if time_s is not None else list(range(n_t)),
+            "time_s": unified_ts.tolist()
+            if unified_ts is not None
+            else list(range(n_t)),
             "position": pos,
             "confidence": conf,
             "behavior_intervals": intervals_out,

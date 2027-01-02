@@ -833,7 +833,8 @@ class Shape:
         return shape_area > min_area
 
     def drawVertex(self, path, i, is_negative=False, is_occluded=False):
-        d = self.point_size / self.scale
+        scale = max(float(self.scale or 1.0), 1e-6)
+        d = self.point_size / scale
         shape = self.point_type
         point = self.points[i]
         if i == self._highlightIndex:
@@ -907,7 +908,8 @@ class Shape:
 
             if vertex.get("occluded", False):
                 painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-                outline_width = max(1, int(round(1.4 / self.scale)))
+                safe_scale = max(float(self.scale or 1.0), 1e-6)
+                outline_width = max(1, int(round(1.4 / safe_scale)))
                 outline_color = QtGui.QColor(fill_color).darker(160)
                 outline_pen = QtGui.QPen(outline_color, outline_width)
                 outline_pen.setCapStyle(QtCore.Qt.RoundCap)
@@ -1008,7 +1010,8 @@ class Shape:
             accent.setColorAt(1.0, fill_color.darker(140))
 
             outline_color = fill_color.darker(160)
-            outline_width = max(1, int(round(1.2 / self.scale)))
+            safe_scale = max(float(self.scale or 1.0), 1e-6)
+            outline_width = max(1, int(round(1.2 / safe_scale)))
             painter.setBrush(QtGui.QBrush(accent))
             painter.setPen(QtGui.QPen(outline_color, outline_width))
 
@@ -1147,13 +1150,22 @@ class Shape:
         if not self.visible or is_collapsed_polygon(self):
             return False
         if self.mask is not None:
-            if not self.points or self.mask.size == 0:
+            if not self.points:
                 return False
-            y = int(round(point.y() - self.points[0].y()))
-            x = int(round(point.x() - self.points[0].x()))
-            if y < 0 or y >= self.mask.shape[0] or x < 0 or x >= self.mask.shape[1]:
+            mask_arr = np.asarray(self.mask)
+            if mask_arr.size == 0 or mask_arr.ndim < 2:
                 return False
-            return bool(self.mask[y, x])
+            if mask_arr.ndim > 2:
+                mask_arr = np.any(mask_arr > 0, axis=tuple(range(2, mask_arr.ndim)))
+            dx = float(point.x()) - float(self.points[0].x())
+            dy = float(point.y()) - float(self.points[0].y())
+            if not (math.isfinite(dx) and math.isfinite(dy)):
+                return False
+            y = int(round(dy))
+            x = int(round(dx))
+            if y < 0 or y >= mask_arr.shape[0] or x < 0 or x >= mask_arr.shape[1]:
+                return False
+            return bool(mask_arr[y, x])
 
         path = self.makePath()
         if not path:
@@ -1457,33 +1469,27 @@ class Shape:
         if self.shape_type != other.shape_type:
             return False
 
-        # If shapes are polygons, check IoU
+        # Check cheap O(1) properties before invoking Shapely IoU.
+        if len(self.points) != len(other.points):
+            return False
+
+        if self.label != other.label or self._closed != other._closed:
+            return False
+
+        # Check if each pair of points are similar within the epsilon tolerance.
+        for point_self, point_other in zip(self.points, other.points):
+            x_self, y_self = point_self.x(), point_self.y()
+            x_other, y_other = point_other.x(), point_other.y()
+            distance = ((x_self - x_other) ** 2 + (y_self - y_other) ** 2) ** 0.5
+            if distance > epsilon:
+                return False
+
+        # If shapes are polygons with >= 4 vertices, also check IoU.
         if self.shape_type == "polygon":
             if len(self.points) >= 4 and len(other.points) >= 4:
                 iou = self.calculate_iou(other)
                 if iou < iou_threshold:
                     return False
-
-        # Check if the number of points are the same
-        if len(self.points) != len(other.points):
-            return False
-
-        # Check if other properties such as label, fill, etc. are equal
-        if self.label != other.label or self._closed != other._closed:
-            return False
-
-        # Check if each pair of points are similar within the epsilon tolerance
-        for point_self, point_other in zip(self.points, other.points):
-            # Extract coordinates of points
-            x_self, y_self = point_self.x(), point_self.y()
-            x_other, y_other = point_other.x(), point_other.y()
-
-            # Calculate distance between points
-            distance = ((x_self - x_other) ** 2 + (y_self - y_other) ** 2) ** 0.5
-
-            # Check if distance is within epsilon tolerance
-            if distance > epsilon:
-                return False
 
         # If all checks passed, return True
         return True
@@ -1530,7 +1536,7 @@ class MultipoinstShape(Shape):
         self.labels.pop(i)
         self.points.pop(i)
 
-    def paint(self, painter):
+    def paint(self, painter, image_width=None, image_height=None):
         if self.points:
             dummy_path = QtGui.QPainterPath()
             original_vertex_color = QtGui.QColor(self.vertex_fill_color)

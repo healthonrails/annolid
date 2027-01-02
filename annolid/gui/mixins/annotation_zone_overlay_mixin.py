@@ -56,7 +56,17 @@ class AnnotationZoneOverlayMixin:
                 "flags": dict(getattr(shape, "flags", {}) or {}),
                 "group_id": getattr(shape, "group_id", None),
                 "visible": bool(getattr(shape, "visible", True)),
+                "locked": bool(
+                    shape.is_locked()
+                    if hasattr(shape, "is_locked")
+                    else getattr(shape, "locked", False)
+                ),
+                "other_data": dict(getattr(shape, "other_data", {}) or {}),
             }
+            if getattr(shape, "_has_explicit_point_labels", False) and getattr(
+                shape, "point_labels", None
+            ):
+                payload["point_labels"] = list(shape.point_labels)
             cloned.append(zone_payload_to_shape(payload))
         return cloned
 
@@ -79,7 +89,8 @@ class AnnotationZoneOverlayMixin:
         if isinstance(cached, list):
             return list(cached)
 
-        png_stems: set[str] = set()
+        image_stems: set[str] = set()
+        image_exts = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
         json_entries: list[tuple[str, Path]] = []
         try:
             with os.scandir(directory) as it:
@@ -95,15 +106,15 @@ class AnnotationZoneOverlayMixin:
                         continue
                     ext = name[dot_idx:].lower()
                     stem = name[:dot_idx]
-                    if ext == ".png":
-                        png_stems.add(stem)
+                    if ext in image_exts:
+                        image_stems.add(stem)
                     elif ext == ".json":
                         json_entries.append((stem, Path(entry.path)))
         except OSError:
             return []
 
         matched = sorted(
-            (path for stem, path in json_entries if stem in png_stems),
+            (path for stem, path in json_entries if stem in image_stems),
             key=lambda p: p.name,
         )
         self._frame_label_index_cache_set(cache_key, signature, list(matched))

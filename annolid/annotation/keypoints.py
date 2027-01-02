@@ -107,26 +107,39 @@ def merge_shapes(new_shapes_list, existing_shapes_list):
 
     def _shape_identity(shape_data):
         if not isinstance(shape_data, dict):
-            return ("", None, "", "", "")
+            return ("", None, "", "", "", None)
         # Same-named landmarks can belong to different animals even without
         # group_id. Read both current metadata and legacy per-shape flags.
         instance_label = shape_data.get("instance_label")
         query_index = shape_data.get("query_index")
+        track_id = shape_data.get("track_id")
         flags = shape_data.get("flags")
         if isinstance(flags, dict):
             if not instance_label:
                 instance_label = flags.get("instance_label")
             if query_index is None:
                 query_index = flags.get("query_index")
+            if track_id is None:
+                track_id = flags.get("track_id")
         other_data = shape_data.get("other_data") or shape_data.get("otherData")
-        if query_index is None and isinstance(other_data, dict):
-            query_index = other_data.get("query_index")
+        if isinstance(other_data, dict):
+            if query_index is None:
+                query_index = other_data.get("query_index")
+            if track_id is None:
+                track_id = other_data.get("track_id")
+        norm_track_id = None
+        if track_id is not None and not isinstance(track_id, (bool, np.bool_)):
+            try:
+                norm_track_id = int(track_id)
+            except (TypeError, ValueError):
+                norm_track_id = str(track_id).strip() or None
         base_identity = (
             str(shape_data.get("label", "")),
             shape_data.get("group_id"),
             str(shape_data.get("shape_type", "")),
             _shape_source(shape_data),
             str(instance_label).strip() if instance_label else "",
+            norm_track_id,
         )
         if query_index is not None and not isinstance(query_index, bool):
             try:
@@ -140,7 +153,9 @@ def merge_shapes(new_shapes_list, existing_shapes_list):
             return False
         if shape_data.get("group_id") is not None:
             return True
-        if shape_data.get("track_id") is not None:
+        if shape_data.get("track_id") is not None and not isinstance(
+            shape_data.get("track_id"), (bool, np.bool_)
+        ):
             return True
         if (
             shape_data.get("instance_label")
@@ -149,11 +164,22 @@ def merge_shapes(new_shapes_list, existing_shapes_list):
             return True
         flags = shape_data.get("flags")
         if isinstance(flags, dict) and (
-            flags.get("instance_label") or flags.get("query_index") is not None
+            flags.get("instance_label")
+            or flags.get("query_index") is not None
+            or (
+                flags.get("track_id") is not None
+                and not isinstance(flags.get("track_id"), (bool, np.bool_))
+            )
         ):
             return True
         other_data = shape_data.get("other_data") or shape_data.get("otherData")
-        if isinstance(other_data, dict) and other_data.get("query_index") is not None:
+        if isinstance(other_data, dict) and (
+            other_data.get("query_index") is not None
+            or (
+                other_data.get("track_id") is not None
+                and not isinstance(other_data.get("track_id"), (bool, np.bool_))
+            )
+        ):
             return True
         return False
 
@@ -243,13 +269,11 @@ def _build_frame_store_record(
         if existing_record is None:
             existing_json = load_existing_json(str(frame_path)) or None
         else:
-            # If a manual PNG+JSON pair on disk was edited after the store was
-            # last written, preserve those newer manual shapes too.
+            # Always preserve manual PNG+JSON shapes on disk when merging, even
+            # if writes to other frames advanced the shared NDJSON store mtime.
             try:
                 if frame_path.exists() and frame_path.with_suffix(".png").exists():
-                    disk_mtime_ns = int(frame_path.stat().st_mtime_ns)
-                    if store_mtime_ns < 0 or disk_mtime_ns > store_mtime_ns:
-                        existing_json = load_existing_json(str(frame_path)) or None
+                    existing_json = load_existing_json(str(frame_path)) or None
             except OSError:
                 existing_json = None
 
@@ -368,6 +392,24 @@ def _write_persisted_frame_json(frame_path: Path, record: dict) -> None:
     )
 
 
+def _guard_not_overwriting_image(frame_path: Path, imagePath: str) -> None:
+    if not imagePath:
+        return
+    img_candidate = Path(str(imagePath)).expanduser()
+    resolved_out = frame_path.expanduser().resolve()
+    resolved_img = (
+        img_candidate.resolve()
+        if img_candidate.is_absolute()
+        else (frame_path.parent / img_candidate).expanduser().resolve()
+    )
+    if resolved_out == resolved_img or (
+        not img_candidate.is_absolute() and resolved_out == img_candidate.resolve()
+    ):
+        raise ValueError(
+            f"Refusing to overwrite image file with label JSON: {frame_path}"
+        )
+
+
 def save_labels(
     filename,
     imagePath,
@@ -404,20 +446,7 @@ def save_labels(
         Optional pre-resolved AnnotationStore instance to reuse across calls.
     """
     frame_path = Path(filename)
-    if imagePath:
-        img_candidate = Path(str(imagePath)).expanduser()
-        resolved_out = frame_path.expanduser().resolve()
-        resolved_img = (
-            img_candidate.resolve()
-            if img_candidate.is_absolute()
-            else (frame_path.parent / img_candidate).expanduser().resolve()
-        )
-        if resolved_out == resolved_img or (
-            not img_candidate.is_absolute() and resolved_out == img_candidate.resolve()
-        ):
-            raise ValueError(
-                f"Refusing to overwrite image file with label JSON: {frame_path}"
-            )
+    _guard_not_overwriting_image(frame_path, imagePath)
     # Check if a PNG file exists with the same name
     png_path = frame_path.with_suffix(".png")
     json_path = frame_path.with_suffix(".json")
@@ -588,8 +617,11 @@ def save_labels_batch(
             fname, labels = entry
             item = {"filename": fname, "label_list": labels}
         frame_path = Path(item["filename"])
+        item_image_path = item.get("imagePath", imagePath)
+        _guard_not_overwriting_image(frame_path, item_image_path)
         png_path = frame_path.with_suffix(".png")
-        if persist_json and png_path.exists() and frame_path.exists():
+        json_path = frame_path.with_suffix(".json")
+        if persist_json and png_path.exists() and json_path.exists():
             continue
         frame_number = AnnotationStore.frame_number_from_path(frame_path)
         if frame_number is None:
@@ -605,6 +637,7 @@ def save_labels_batch(
             label_list=item["label_list"],
             height=item.get("height", height),
             width=item.get("width", width),
+            imageData=item.get("imageData"),
             otherData=item.get("otherData"),
             save_image_to_json=save_image_to_json,
             flags=item.get("flags"),
@@ -649,6 +682,7 @@ def save_labels_batch(
                 shapes=shapes,
                 height=item.get("height", height),
                 width=item.get("width", width),
+                imageData=item.get("imageData"),
                 otherData=item.get("otherData"),
                 save_image_to_json=save_image_to_json,
                 flags=item.get("flags"),
@@ -679,36 +713,59 @@ def to_labelme(img_folder, anno_file, multiple_animals=True):
     """
     import pandas as pd
 
-    df = pd.read_hdf(os.path.join(img_folder, anno_file))
+    folder_root = Path(img_folder).expanduser().resolve()
+    anno_path = (folder_root / str(anno_file)).expanduser().resolve()
+    df = pd.read_hdf(str(anno_path))
     scorer = df.columns.get_level_values(0)[0]
+
+    def _resolve_row_image(raw_imname) -> Path | None:
+        if isinstance(raw_imname, tuple):
+            rel_parts = [str(p) for p in raw_imname if str(p).strip()]
+            rel_str = os.path.join(*rel_parts) if rel_parts else ""
+        else:
+            rel_str = str(raw_imname or "")
+        rel_str = rel_str.strip().replace("\\", "/")
+        if not rel_str:
+            return None
+        cand = (folder_root / rel_str).expanduser().resolve()
+        if not cand.is_relative_to(folder_root):
+            logger.warning("Skipping image path outside img_folder: %r", raw_imname)
+            return None
+        return cand
+
     if multiple_animals:
-        individuals = df.columns.get_level_values(1)
-        bodyparts = df.columns.get_level_values(2)
+        individuals = list(dict.fromkeys(df.columns.get_level_values(1)))
+        bodyparts = list(dict.fromkeys(df.columns.get_level_values(2)))
 
         for ind, imname in enumerate(df.index):
-            img_path = os.path.join(img_folder, imname)
+            img_resolved = _resolve_row_image(imname)
+            if img_resolved is None:
+                continue
+            img_path = str(img_resolved)
             image = cv2.imread(img_path)
             if image is None:
                 logger.warning("Failed to read image: %s", img_path)
                 continue
             image_height, image_width = image.shape[:2]
+            row = df.iloc[ind]
             label_list = []
-            for idv in set(individuals):
-                for b in set(bodyparts):
-                    s = Shape(label=f"{idv}_{b}", shape_type="point", flags={})
-                    x = df.iloc[ind][scorer][idv][b]["x"]
-                    y = df.iloc[ind][scorer][idv][b]["y"]
+            for idv in individuals:
+                for b in bodyparts:
+                    if (scorer, idv, b, "x") not in df.columns or (
+                        scorer,
+                        idv,
+                        b,
+                        "y",
+                    ) not in df.columns:
+                        continue
+                    x = row[(scorer, idv, b, "x")]
+                    y = row[(scorer, idv, b, "y")]
                     if np.isfinite(x) and np.isfinite(y):
-                        s.addPoint((x, y))
+                        s = Shape(label=f"{idv}_{b}", shape_type="point", flags={})
+                        s.addPoint((float(x), float(y)))
                         label_list.append(s)
-            output_path = str(Path(img_path).with_suffix(".json"))
-            if (
-                Path(output_path).expanduser().resolve()
-                == Path(img_path).expanduser().resolve()
-            ):
-                raise ValueError(
-                    f"Refusing to overwrite image file with label JSON: {img_path}"
-                )
+            output_path = str(img_resolved.with_suffix(".json"))
+            _guard_not_overwriting_image(Path(output_path), img_path)
             save_labels(
                 output_path,
                 img_path,
@@ -717,11 +774,13 @@ def to_labelme(img_folder, anno_file, multiple_animals=True):
                 image_width,
             )
     else:
-        bodyparts = df.columns.get_level_values(1)
+        bodyparts = list(dict.fromkeys(df.columns.get_level_values(1)))
 
         for ind, imname in enumerate(df.index):
-            img_path = os.path.join(img_folder, imname)
-            print(img_folder, imname)
+            img_resolved = _resolve_row_image(imname)
+            if img_resolved is None:
+                continue
+            img_path = str(img_resolved)
             image = cv2.imread(img_path)
             if image is None:
                 logger.warning("Failed to read image: %s", img_path)
@@ -735,23 +794,24 @@ def to_labelme(img_folder, anno_file, multiple_animals=True):
                 continue
             image_height = ny
             image_width = nx
+            row = df.iloc[ind]
             label_list = []
 
-            for b in set(bodyparts):
-                s = Shape(label=f"{b}", shape_type="point", flags={})
-                x = df.iloc[ind][scorer][b]["x"]
-                y = df.iloc[ind][scorer][b]["y"]
+            for b in bodyparts:
+                if (scorer, b, "x") not in df.columns or (
+                    scorer,
+                    b,
+                    "y",
+                ) not in df.columns:
+                    continue
+                x = row[(scorer, b, "x")]
+                y = row[(scorer, b, "y")]
                 if np.isfinite(x) and np.isfinite(y):
-                    s.addPoint((x, y))
+                    s = Shape(label=f"{b}", shape_type="point", flags={})
+                    s.addPoint((float(x), float(y)))
                     label_list.append(s)
-            output_path = str(Path(img_path).with_suffix(".json"))
-            if (
-                Path(output_path).expanduser().resolve()
-                == Path(img_path).expanduser().resolve()
-            ):
-                raise ValueError(
-                    f"Refusing to overwrite image file with label JSON: {img_path}"
-                )
+            output_path = str(img_resolved.with_suffix(".json"))
+            _guard_not_overwriting_image(Path(output_path), img_path)
             save_labels(
                 output_path,
                 img_path,
@@ -766,8 +826,12 @@ def get_shapes(points, label_name, scale_factor=224 / 512):
     Convert 2d points with label name to polygon shapes
     """
     shape = Shape(label=label_name, shape_type="polygon", flags={})
-    for x, y in points * scale_factor:
-        if x > 0 and y > 0:
+    pts_arr = np.asarray(points, dtype=np.float64)
+    if pts_arr.ndim != 2 or pts_arr.shape[1] < 2:
+        return shape
+    scaled = pts_arr[:, :2] * float(scale_factor)
+    for x, y in scaled:
+        if math.isfinite(float(x)) and math.isfinite(float(y)) and x > 0 and y > 0:
             shape.addPoint((int(y), int(x)))
     return shape
 
@@ -788,12 +852,21 @@ def calc_pck(gt_keypoints, est_keypoints, threshold=0.3):
     Returns:
         float: the PCK@threshold score
     """
-    num_keypoints = gt_keypoints.shape[0]
-    pck = np.zeros(num_keypoints)
-    for i in range(num_keypoints):
-        gt_kp = gt_keypoints[i]
-        est_kp = est_keypoints[i]
-        error = np.linalg.norm(gt_kp - est_kp)
-        if error < threshold:
-            pck[i] = 1
-    return np.mean(pck)
+    gt_arr = np.asarray(gt_keypoints, dtype=np.float64)
+    est_arr = np.asarray(est_keypoints, dtype=np.float64)
+    if gt_arr.shape != est_arr.shape:
+        raise ValueError(
+            f"gt_keypoints shape {gt_arr.shape} must match est_keypoints shape {est_arr.shape}."
+        )
+    if gt_arr.size == 0 or gt_arr.shape[0] == 0:
+        return 0.0
+    if gt_arr.ndim != 2:
+        raise ValueError(f"Expected 2D keypoint arrays, got shape {gt_arr.shape}.")
+    thr = float(threshold)
+    if not math.isfinite(thr) or thr < 0.0:
+        raise ValueError(
+            f"threshold must be finite and non-negative, got {threshold!r}."
+        )
+    dists = np.linalg.norm(gt_arr - est_arr, axis=1)
+    correct = np.isfinite(dists) & (dists < thr)
+    return float(np.mean(correct))

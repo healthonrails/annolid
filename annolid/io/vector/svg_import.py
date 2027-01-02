@@ -15,6 +15,7 @@ _COMMAND_RE = re.compile(
 )
 _MATRIX_RE = re.compile(r"([A-Za-z]+)\(([^)]*)\)")
 _MAX_SVG_BYTES = 50 * 1024 * 1024
+_MAX_SVG_NESTING_DEPTH = 256
 _UNSAFE_XML_ENTITY_RE = re.compile(
     r"<!(?:ENTITY|DOCTYPE[^>]*\[)\b|<!DOCTYPE[^>]*\[",
     re.IGNORECASE | re.DOTALL,
@@ -148,11 +149,106 @@ def parse_svg_transform(value: str | None) -> np.ndarray:
                 )
             else:
                 current = rotation
+        elif name == "skewx" and args:
+            current = np.array(
+                [
+                    [1.0, math.tan(math.radians(args[0])), 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=float,
+            )
+        elif name == "skewy" and args:
+            current = np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [math.tan(math.radians(args[0])), 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=float,
+            )
         elif name == "matrix" and len(args) == 6:
             a, b, c, d, e, f = args
             current = np.array([[a, c, e], [b, d, f], [0.0, 0.0, 1.0]], dtype=float)
         matrix = matrix @ current
     return matrix
+
+
+def _sample_arc(
+    start: tuple[float, float],
+    rx: float,
+    ry: float,
+    x_rot_deg: float,
+    large_arc: int,
+    sweep: int,
+    end: tuple[float, float],
+) -> list[tuple[float, float]]:
+    """Sample an SVG elliptical arc (W3C SVG 1.1 F.6.5–F.6.6 endpoint-to-center)."""
+    x1, y1 = start
+    x2, y2 = end
+    if math.hypot(x2 - x1, y2 - y1) <= 1e-12:
+        return []
+    rx = abs(float(rx))
+    ry = abs(float(ry))
+    if rx <= 1e-12 or ry <= 1e-12:
+        return [end]
+
+    phi = math.radians(float(x_rot_deg) % 360.0)
+    cos_p = math.cos(phi)
+    sin_p = math.sin(phi)
+
+    dx2 = 0.5 * (x1 - x2)
+    dy2 = 0.5 * (y1 - y2)
+    x1p = cos_p * dx2 + sin_p * dy2
+    y1p = -sin_p * dx2 + cos_p * dy2
+
+    lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        scale = math.sqrt(lam)
+        rx *= scale
+        ry *= scale
+
+    rx2 = rx * rx
+    ry2 = ry * ry
+    x1p2 = x1p * x1p
+    y1p2 = y1p * y1p
+    num = max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
+    den = rx2 * y1p2 + ry2 * x1p2
+    sign = -1.0 if bool(large_arc) == bool(sweep) else 1.0
+    coef = sign * math.sqrt(num / den) if den > 1e-18 else 0.0
+    cxp = coef * (rx * y1p / ry)
+    cyp = coef * -(ry * x1p / rx)
+
+    cx = cos_p * cxp - sin_p * cyp + 0.5 * (x1 + x2)
+    cy = sin_p * cxp + cos_p * cyp + 0.5 * (y1 + y2)
+
+    def _vec_angle(ux: float, uy: float, vx: float, vy: float) -> float:
+        dot = ux * vx + uy * vy
+        cross = ux * vy - uy * vx
+        return math.atan2(cross, dot)
+
+    ux = (x1p - cxp) / rx
+    uy = (y1p - cyp) / ry
+    vx = (-x1p - cxp) / rx
+    vy = (-y1p - cyp) / ry
+    theta1 = _vec_angle(1.0, 0.0, ux, uy)
+    dtheta = _vec_angle(ux, uy, vx, vy)
+    if not sweep and dtheta > 0.0:
+        dtheta -= 2.0 * math.pi
+    elif sweep and dtheta < 0.0:
+        dtheta += 2.0 * math.pi
+
+    steps = max(4, min(64, int(math.ceil(abs(dtheta) / (math.pi / 16.0)))))
+    samples: list[tuple[float, float]] = []
+    for i in range(1, steps):
+        theta = theta1 + dtheta * (i / float(steps))
+        ct = math.cos(theta)
+        st = math.sin(theta)
+        px = cx + cos_p * rx * ct - sin_p * ry * st
+        py = cy + sin_p * rx * ct + cos_p * ry * st
+        samples.append((px, py))
+    samples.append(end)
+    return samples
 
 
 def _sample_quadratic(
@@ -238,40 +334,56 @@ def _simplify_polyline(
     if len(work_points) <= 2:
         return list(points)
 
-    def _rdp(segment: list[tuple[float, float]]) -> list[tuple[float, float]]:
-        if len(segment) <= 2:
-            return list(segment)
-        start = segment[0]
-        end = segment[-1]
+    n = len(work_points)
+    keep = [False] * n
+    keep[0] = True
+    keep[-1] = True
+    stack: list[tuple[int, int]] = [(0, n - 1)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= 1:
+            continue
+        start = work_points[lo]
+        end = work_points[hi]
         max_distance = -1.0
         split_index = -1
-        for index in range(1, len(segment) - 1):
-            distance = _point_line_distance(segment[index], start, end)
+        for index in range(lo + 1, hi):
+            distance = _point_line_distance(work_points[index], start, end)
             if distance > max_distance:
                 max_distance = distance
                 split_index = index
-        if max_distance > epsilon and split_index > 0:
-            left = _rdp(segment[: split_index + 1])
-            right = _rdp(segment[split_index:])
-            return left[:-1] + right
-        return [start, end]
+        if max_distance > epsilon and split_index > lo:
+            keep[split_index] = True
+            stack.append((split_index, hi))
+            stack.append((lo, split_index))
 
-    simplified = _rdp(work_points)
+    simplified = [pt for pt, flag in zip(work_points, keep) if flag]
     if closed:
         simplified.append(simplified[0])
     return simplified
 
 
-def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
+def flatten_svg_subpaths(
+    path_data: str,
+    *,
+    simplify: bool = True,
+) -> list[list[tuple[float, float]]]:
     """Flatten an SVG path ``d`` string into one polyline per ``M``/``m`` subpath."""
     tokens = list(_token_iter(path_data))
     subpaths: list[list[tuple[float, float]]] = []
     current_subpath: list[tuple[float, float]] = []
     idx = 0
     command = None
+    prev_op: str | None = None
+    prev_cubic_ctrl: tuple[float, float] | None = None
+    prev_quad_ctrl: tuple[float, float] | None = None
     current = (0.0, 0.0)
     start = (0.0, 0.0)
     closed_subpath = False
+
+    def _emit_subpath(pts: list[tuple[float, float]]) -> None:
+        if pts:
+            subpaths.append(_simplify_polyline(pts) if simplify else list(pts))
 
     def next_float() -> float:
         nonlocal idx
@@ -319,7 +431,7 @@ def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
 
         if op == "M":
             if current_subpath:
-                subpaths.append(_simplify_polyline(current_subpath))
+                _emit_subpath(current_subpath)
                 current_subpath = []
             closed_subpath = False
             x = next_float()
@@ -328,15 +440,21 @@ def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
             start = current
             current_subpath.append(current)
             command = "L" if absolute else "l"
+            prev_op = "M"
+            prev_cubic_ctrl = None
+            prev_quad_ctrl = None
         elif op == "Z":
             current = start
             if current_subpath and current_subpath[-1] != start:
                 current_subpath.append(start)
             if current_subpath:
-                subpaths.append(_simplify_polyline(current_subpath))
+                _emit_subpath(current_subpath)
                 current_subpath = []
             closed_subpath = True
             command = None
+            prev_op = "Z"
+            prev_cubic_ctrl = None
+            prev_quad_ctrl = None
         else:
             if closed_subpath and not current_subpath:
                 current_subpath.append(current)
@@ -346,24 +464,42 @@ def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
                 y = next_float()
                 current = (x, y) if absolute else (current[0] + x, current[1] + y)
                 current_subpath.append(current)
+                prev_cubic_ctrl = None
+                prev_quad_ctrl = None
             elif op == "H":
                 x = next_float()
                 current = (x, current[1]) if absolute else (current[0] + x, current[1])
                 current_subpath.append(current)
+                prev_cubic_ctrl = None
+                prev_quad_ctrl = None
             elif op == "V":
                 y = next_float()
                 current = (current[0], y) if absolute else (current[0], current[1] + y)
                 current_subpath.append(current)
+                prev_cubic_ctrl = None
+                prev_quad_ctrl = None
             elif op == "Q":
                 x1, y1, x, y = next_float(), next_float(), next_float(), next_float()
                 control = (x1, y1) if absolute else (current[0] + x1, current[1] + y1)
                 end = (x, y) if absolute else (current[0] + x, current[1] + y)
                 current_subpath.extend(_sample_quadratic(current, control, end))
                 current = end
+                prev_quad_ctrl = control
+                prev_cubic_ctrl = None
             elif op == "T":
                 x, y = next_float(), next_float()
-                current = (x, y) if absolute else (current[0] + x, current[1] + y)
-                current_subpath.append(current)
+                if prev_op in {"Q", "T"} and prev_quad_ctrl is not None:
+                    control = (
+                        2.0 * current[0] - prev_quad_ctrl[0],
+                        2.0 * current[1] - prev_quad_ctrl[1],
+                    )
+                else:
+                    control = current
+                end = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.extend(_sample_quadratic(current, control, end))
+                current = end
+                prev_quad_ctrl = control
+                prev_cubic_ctrl = None
             elif op == "C":
                 x1, y1, x2, y2, x, y = (
                     next_float(),
@@ -378,23 +514,40 @@ def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
                 end = (x, y) if absolute else (current[0] + x, current[1] + y)
                 current_subpath.extend(_sample_cubic(current, control1, control2, end))
                 current = end
+                prev_cubic_ctrl = control2
+                prev_quad_ctrl = None
             elif op == "S":
                 x2, y2, x, y = next_float(), next_float(), next_float(), next_float()
+                if prev_op in {"C", "S"} and prev_cubic_ctrl is not None:
+                    control1 = (
+                        2.0 * current[0] - prev_cubic_ctrl[0],
+                        2.0 * current[1] - prev_cubic_ctrl[1],
+                    )
+                else:
+                    control1 = current
                 control2 = (x2, y2) if absolute else (current[0] + x2, current[1] + y2)
                 end = (x, y) if absolute else (current[0] + x, current[1] + y)
-                current_subpath.extend(_sample_cubic(current, current, control2, end))
+                current_subpath.extend(_sample_cubic(current, control1, control2, end))
                 current = end
+                prev_cubic_ctrl = control2
+                prev_quad_ctrl = None
             elif op == "A":
-                _rx, _ry, _x_rot = next_float(), next_float(), next_float()
-                _large_arc, _sweep = next_flag(), next_flag()
+                rx, ry, x_rot = next_float(), next_float(), next_float()
+                large_arc, sweep = next_flag(), next_flag()
                 x, y = next_float(), next_float()
-                current = (x, y) if absolute else (current[0] + x, current[1] + y)
-                current_subpath.append(current)
+                end = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.extend(
+                    _sample_arc(current, rx, ry, x_rot, large_arc, sweep, end)
+                )
+                current = end
+                prev_cubic_ctrl = None
+                prev_quad_ctrl = None
             else:
                 raise ValueError(f"Unsupported SVG path command: {command}")
+            prev_op = op
 
     if current_subpath:
-        subpaths.append(_simplify_polyline(current_subpath))
+        _emit_subpath(current_subpath)
     return subpaths
 
 
@@ -433,11 +586,15 @@ def _points_from_element(tag: str, element: ET.Element) -> list[tuple[float, flo
         y = _parse_float(element.get("y"))
         width = _parse_float(element.get("width"))
         height = _parse_float(element.get("height"))
+        if width <= 0.0 or height <= 0.0:
+            return []
         return [(x, y), (x + width, y), (x + width, y + height), (x, y + height)]
     if tag == "circle":
         cx = _parse_float(element.get("cx"))
         cy = _parse_float(element.get("cy"))
         radius = _parse_float(element.get("r"))
+        if radius <= 0.0:
+            return []
         return [
             (
                 cx + math.cos((2.0 * math.pi * idx) / 32.0) * radius,
@@ -450,6 +607,8 @@ def _points_from_element(tag: str, element: ET.Element) -> list[tuple[float, flo
         cy = _parse_float(element.get("cy"))
         rx = _parse_float(element.get("rx"))
         ry = _parse_float(element.get("ry"))
+        if rx <= 0.0 or ry <= 0.0:
+            return []
         return [
             (
                 cx + math.cos((2.0 * math.pi * idx) / 32.0) * rx,
@@ -469,10 +628,7 @@ def _iter_paths(
     parent_layer: str | None,
     items: list[ImportedPath],
 ) -> None:
-    if _is_hidden(element):
-        return
-    tag = _strip_ns(element.tag)
-    if tag in {
+    ignored_tags = {
         "defs",
         "clipPath",
         "clippath",
@@ -483,102 +639,119 @@ def _iter_paths(
         "metadata",
         "namedview",
         "foreignObject",
-    }:
-        return
-    transform = parent_transform @ parse_svg_transform(element.get("transform"))
-    layer_name = parent_layer
-    if tag == "g":
-        layer_name = (
-            element.get("{http://www.inkscape.org/namespaces/inkscape}label")
-            or element.get("id")
-            or parent_layer
-        )
-    if tag == "path":
-        raw_subpaths = [
-            sp for sp in flatten_svg_subpaths(element.get("d", "")) if len(sp) >= 2
-        ]
-        base_id = element.get("id")
-        multi_subpath = len(raw_subpaths) > 1
-        for sub_idx, raw_pts in enumerate(raw_subpaths):
-            points = _apply_transform(raw_pts, transform)
-            if len(points) < 2:
-                continue
-            kind = (
-                "polygon"
-                if len(points) >= 3 and points[0] == points[-1]
-                else "polyline"
+    }
+    stack: list[tuple[ET.Element, np.ndarray, str | None, int]] = [
+        (element, parent_transform, parent_layer, 0)
+    ]
+    while stack:
+        node, cur_parent_transform, cur_parent_layer, depth = stack.pop()
+        if depth > _MAX_SVG_NESTING_DEPTH:
+            raise ValueError(
+                f"SVG nesting depth exceeds maximum allowed ({_MAX_SVG_NESTING_DEPTH})."
             )
-            if base_id:
-                shape_id = f"{base_id}_{sub_idx + 1}" if multi_subpath else base_id
-            else:
-                shape_id = f"shape_{len(items)}"
-            items.append(
-                ImportedPath(
-                    id=shape_id,
-                    label=base_id or layer_name,
-                    kind=kind,
-                    points=points,
-                    stroke=_resolve_color(element, "stroke"),
-                    fill=_resolve_color(element, "fill"),
-                    layer_name=layer_name,
-                    transform=[float(v) for v in transform.reshape(-1)],
-                    source_tag=tag,
+        if _is_hidden(node):
+            continue
+        tag = _strip_ns(node.tag)
+        if tag in ignored_tags:
+            continue
+        transform = cur_parent_transform @ parse_svg_transform(node.get("transform"))
+        layer_name = cur_parent_layer
+        if tag == "g":
+            layer_name = (
+                node.get("{http://www.inkscape.org/namespaces/inkscape}label")
+                or node.get("id")
+                or cur_parent_layer
+            )
+        if tag == "path":
+            raw_subpaths = [
+                sp
+                for sp in flatten_svg_subpaths(node.get("d", ""), simplify=False)
+                if len(sp) >= 2
+            ]
+            base_id = node.get("id")
+            multi_subpath = len(raw_subpaths) > 1
+            for sub_idx, raw_pts in enumerate(raw_subpaths):
+                transformed = _apply_transform(raw_pts, transform)
+                points = _simplify_polyline(transformed)
+                if len(points) < 2:
+                    continue
+                is_closed_ring = len(points) >= 4 and points[0] == points[-1]
+                kind = "polygon" if is_closed_ring else "polyline"
+                if base_id:
+                    shape_id = f"{base_id}_{sub_idx + 1}" if multi_subpath else base_id
+                else:
+                    shape_id = f"shape_{len(items)}"
+                items.append(
+                    ImportedPath(
+                        id=shape_id,
+                        label=base_id or layer_name,
+                        kind=kind,
+                        points=points,
+                        stroke=_resolve_color(node, "stroke"),
+                        fill=_resolve_color(node, "fill"),
+                        layer_name=layer_name,
+                        transform=[float(v) for v in transform.reshape(-1)],
+                        source_tag=tag,
+                    )
                 )
-            )
-    elif tag in {"polygon", "polyline", "line", "rect", "circle", "ellipse"}:
-        points = _apply_transform(_points_from_element(tag, element), transform)
-        if len(points) >= 2:
-            kind = "polyline"
-            if tag in {"polygon", "rect", "circle", "ellipse"}:
-                kind = "polygon"
-            items.append(
-                ImportedPath(
-                    id=element.get("id", f"shape_{len(items)}"),
-                    label=element.get("id") or layer_name,
-                    kind=kind,
-                    points=points,
-                    stroke=_resolve_color(element, "stroke"),
-                    fill=_resolve_color(element, "fill"),
-                    layer_name=layer_name,
-                    transform=[float(v) for v in transform.reshape(-1)],
-                    source_tag=tag,
+        elif tag in {"polygon", "polyline", "line", "rect", "circle", "ellipse"}:
+            points = _apply_transform(_points_from_element(tag, node), transform)
+            if len(points) >= 2:
+                kind = "polyline"
+                if tag in {"polygon", "rect", "circle", "ellipse"}:
+                    kind = "polygon"
+                items.append(
+                    ImportedPath(
+                        id=node.get("id", f"shape_{len(items)}"),
+                        label=node.get("id") or layer_name,
+                        kind=kind,
+                        points=points,
+                        stroke=_resolve_color(node, "stroke"),
+                        fill=_resolve_color(node, "fill"),
+                        layer_name=layer_name,
+                        transform=[float(v) for v in transform.reshape(-1)],
+                        source_tag=tag,
+                    )
                 )
-            )
-    elif tag == "text":
-        x = _parse_float(element.get("x"))
-        y = _parse_float(element.get("y"))
-        points = _apply_transform([(x, y)], transform)
-        if points:
-            items.append(
-                ImportedPath(
-                    id=element.get("id", f"shape_{len(items)}"),
-                    label=element.get("id") or layer_name,
-                    kind="text",
-                    points=points,
-                    text="".join(element.itertext()).strip() or None,
-                    stroke=_resolve_color(element, "stroke"),
-                    fill=_resolve_color(element, "fill"),
-                    layer_name=layer_name,
-                    transform=[float(v) for v in transform.reshape(-1)],
-                    source_tag=tag,
+        elif tag == "text":
+            x = _parse_float(node.get("x"))
+            y = _parse_float(node.get("y"))
+            points = _apply_transform([(x, y)], transform)
+            if points:
+                items.append(
+                    ImportedPath(
+                        id=node.get("id", f"shape_{len(items)}"),
+                        label=node.get("id") or layer_name,
+                        kind="text",
+                        points=points,
+                        text="".join(node.itertext()).strip() or None,
+                        stroke=_resolve_color(node, "stroke"),
+                        fill=_resolve_color(node, "fill"),
+                        layer_name=layer_name,
+                        transform=[float(v) for v in transform.reshape(-1)],
+                        source_tag=tag,
+                    )
                 )
-            )
-    for child in list(element):
-        _iter_paths(
-            child,
-            parent_transform=transform,
-            parent_layer=layer_name,
-            items=items,
-        )
+        children = list(node)
+        for child in reversed(children):
+            stack.append((child, transform, layer_name, depth + 1))
 
 
 def import_svg_document(path: str | Path) -> ImportedVectorDocument:
     resolved = Path(path)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SVG file not found: {resolved}")
     if resolved.stat().st_size > _MAX_SVG_BYTES:
         raise ValueError(
             f"SVG file exceeds maximum allowed size ({_MAX_SVG_BYTES} bytes): {resolved}"
         )
-    root = _safe_parse_svg_text(resolved.read_text(encoding="utf-8"))
+    with resolved.open("rb") as fh:
+        raw_bytes = fh.read(_MAX_SVG_BYTES + 1)
+    if len(raw_bytes) > _MAX_SVG_BYTES:
+        raise ValueError(
+            f"SVG file exceeds maximum allowed size ({_MAX_SVG_BYTES} bytes): {resolved}"
+        )
+    root = _safe_parse_svg_text(raw_bytes.decode("utf-8"))
     return _import_svg_root(root, source_path=str(resolved))
 
 

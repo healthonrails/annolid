@@ -270,15 +270,23 @@ def _parse_sleap_metadata_skeletons(meta: object) -> Optional[List[SkeletonSpec]
                     continue
                 src_key, src_name = resolve_node_ref(lk.get("source"))
                 dst_key, dst_name = resolve_node_ref(lk.get("target"))
-                a = ref_to_local_name.get(src_key) or (
-                    ref_to_local_name.get(src_key[1])
-                    if isinstance(src_key, tuple)
-                    else src_name
+                a = (
+                    ref_to_local_name.get(src_key)
+                    or (
+                        ref_to_local_name.get(src_key[1])
+                        if isinstance(src_key, tuple)
+                        else None
+                    )
+                    or src_name
                 )
-                b = ref_to_local_name.get(dst_key) or (
-                    ref_to_local_name.get(dst_key[1])
-                    if isinstance(dst_key, tuple)
-                    else dst_name
+                b = (
+                    ref_to_local_name.get(dst_key)
+                    or (
+                        ref_to_local_name.get(dst_key[1])
+                        if isinstance(dst_key, tuple)
+                        else None
+                    )
+                    or dst_name
                 )
                 if not a or not b or a == b:
                     continue
@@ -541,36 +549,80 @@ class SleapH5Reader:
         return fallback
 
     def iter_instances(self, skeletons: List[SkeletonSpec]) -> Iterable[InstanceRecord]:
-        frames = self._require_ds("frames")
-        inst = self._require_ds("instances")
-        pts = self._require_ds("points")
-        pred_pts = self._maybe_ds("pred_points")
+        frames_ds = self._require_ds("frames")
+        inst_ds = self._require_ds("instances")
+        pts_ds = self._require_ds("points")
+        pred_pts_ds = self._maybe_ds("pred_points")
         track_names = self.read_track_names()
 
-        pt_fields = set(pts.dtype.fields.keys()) if pts.dtype.fields else set()
+        pt_fields = set(pts_ds.dtype.fields.keys()) if pts_ds.dtype.fields else set()
         if not {"x", "y"}.issubset(pt_fields):
             raise KeyError(
                 f"/points missing x/y columns. Found fields: {sorted(pt_fields)}"
             )
+        pred_pt_fields = (
+            set(pred_pts_ds.dtype.fields.keys())
+            if pred_pts_ds is not None and pred_pts_ds.dtype.fields
+            else set()
+        )
+        if pred_pts_ds is not None and not {"x", "y"}.issubset(pred_pt_fields):
+            raise KeyError(
+                f"/pred_points missing x/y columns. Found fields: {sorted(pred_pt_fields)}"
+            )
 
-        inst_fields = set(inst.dtype.fields.keys()) if inst.dtype.fields else set()
+        inst_fields = (
+            set(inst_ds.dtype.fields.keys()) if inst_ds.dtype.fields else set()
+        )
         has_instance_type = "instance_type" in inst_fields
         has_skeleton_id = "skeleton" in inst_fields
         has_inst_score = "score" in inst_fields
+        has_track = "track" in inst_fields
 
-        frame_fields = set(frames.dtype.fields.keys()) if frames.dtype.fields else set()
+        frame_fields = (
+            set(frames_ds.dtype.fields.keys()) if frames_ds.dtype.fields else set()
+        )
         has_video_idx = "video" in frame_fields
 
-        for fr in frames:
+        # Preload structured HDF5 arrays once to avoid O(N) per-instance HDF5 hyperslab calls.
+        frames_arr = frames_ds[:]
+        inst_arr = inst_ds[:]
+        pts_arr = pts_ds[:]
+        pred_pts_arr = pred_pts_ds[:] if pred_pts_ds is not None else None
+        n_inst_total = int(len(inst_arr))
+        n_pts_total = int(len(pts_arr))
+        n_pred_pts_total = int(len(pred_pts_arr)) if pred_pts_arr is not None else 0
+
+        pts_x = pts_arr["x"]
+        pts_y = pts_arr["y"]
+        pts_vis = pts_arr["visible"] if "visible" in pt_fields else None
+        pts_score = pts_arr["score"] if "score" in pt_fields else None
+        pred_x = pred_pts_arr["x"] if pred_pts_arr is not None else None
+        pred_y = pred_pts_arr["y"] if pred_pts_arr is not None else None
+        pred_vis = (
+            pred_pts_arr["visible"]
+            if pred_pts_arr is not None and "visible" in pred_pt_fields
+            else None
+        )
+        pred_score = (
+            pred_pts_arr["score"]
+            if pred_pts_arr is not None and "score" in pred_pt_fields
+            else None
+        )
+
+        for fr in frames_arr:
             video_index = int(fr["video"]) if has_video_idx else 0
             frame_idx = int(fr["frame_idx"])
             i0 = int(fr["instance_id_start"])
             i1 = int(fr["instance_id_end"])
             if i1 <= i0:
                 continue
+            if i0 < 0 or i1 > n_inst_total:
+                raise ValueError(
+                    f"Out-of-bounds instance slice [{i0}:{i1}] for /instances of length {n_inst_total}."
+                )
 
-            for inst_row in inst[i0:i1]:
-                track_id = int(inst_row["track"]) if "track" in inst_fields else -1
+            for inst_row in inst_arr[i0:i1]:
+                track_id = int(inst_row["track"]) if has_track else -1
                 track_name = (
                     track_names[track_id] if 0 <= track_id < len(track_names) else None
                 )
@@ -585,37 +637,50 @@ class SleapH5Reader:
                     continue
 
                 is_pred = False
-                point_ds = pts
-                if has_instance_type:
-                    if int(inst_row["instance_type"]) == INSTANCE_TYPE_PREDICTED:
-                        is_pred = True
-                        if pred_pts is None:
-                            raise KeyError(
-                                "Found predicted instances but /pred_points dataset is missing."
-                            )
-                        point_ds = pred_pts
-
-                pfields = (
-                    set(point_ds.dtype.fields.keys())
-                    if point_ds.dtype.fields
-                    else set()
-                )
-                if not {"x", "y"}.issubset(pfields):
-                    raise KeyError(
-                        f"Point dataset missing x/y columns. Found fields: {sorted(pfields)}"
+                if (
+                    has_instance_type
+                    and int(inst_row["instance_type"]) == INSTANCE_TYPE_PREDICTED
+                ):
+                    is_pred = True
+                    if pred_pts_arr is None:
+                        raise KeyError(
+                            "Found predicted instances but /pred_points dataset is missing."
+                        )
+                    if ps < 0 or pe > n_pred_pts_total:
+                        raise ValueError(
+                            f"Out-of-bounds predicted point slice [{ps}:{pe}] for /pred_points of length {n_pred_pts_total}."
+                        )
+                    xs = np.asarray(pred_x[ps:pe], dtype=np.float64)
+                    ys = np.asarray(pred_y[ps:pe], dtype=np.float64)
+                    vis = (
+                        np.asarray(pred_vis[ps:pe], dtype=bool)
+                        if pred_vis is not None
+                        else None
+                    )
+                    pt_scores = (
+                        np.asarray(pred_score[ps:pe], dtype=np.float64)
+                        if pred_score is not None
+                        else None
+                    )
+                else:
+                    if ps < 0 or pe > n_pts_total:
+                        raise ValueError(
+                            f"Out-of-bounds point slice [{ps}:{pe}] for /points of length {n_pts_total}."
+                        )
+                    xs = np.asarray(pts_x[ps:pe], dtype=np.float64)
+                    ys = np.asarray(pts_y[ps:pe], dtype=np.float64)
+                    vis = (
+                        np.asarray(pts_vis[ps:pe], dtype=bool)
+                        if pts_vis is not None
+                        else None
+                    )
+                    pt_scores = (
+                        np.asarray(pts_score[ps:pe], dtype=np.float64)
+                        if pts_score is not None
+                        else None
                     )
 
-                xs = point_ds["x"][ps:pe].astype(np.float64, copy=False)
-                ys = point_ds["y"][ps:pe].astype(np.float64, copy=False)
                 xy = np.stack([xs, ys], axis=1)
-
-                vis = None
-                if "visible" in pfields:
-                    vis = point_ds["visible"][ps:pe].astype(bool, copy=False)
-
-                pt_scores = None
-                if "score" in pfields:
-                    pt_scores = point_ds["score"][ps:pe].astype(np.float64, copy=False)
 
                 inst_score = None
                 if has_inst_score:
@@ -665,10 +730,18 @@ class SleapH5Reader:
         if frame_nums_ds is None:
             frame_numbers = np.arange(int(video_ds.shape[0]), dtype=np.int64)
         else:
-            frame_numbers = np.array(frame_nums_ds[:], dtype=np.int64)
+            frame_numbers = np.array(frame_nums_ds[:], dtype=np.int64).ravel()
 
         mapping: Dict[int, str] = {}
-        n = int(video_ds.shape[0])
+        n = min(int(video_ds.shape[0]), int(frame_numbers.shape[0]))
+        if int(frame_numbers.shape[0]) != int(video_ds.shape[0]):
+            logger.warning(
+                "Embedded SLEAP frame_numbers length (%d) differs from video dataset length (%d) for video %d; clamping to %d.",
+                int(frame_numbers.shape[0]),
+                int(video_ds.shape[0]),
+                int(video_index),
+                n,
+            )
         safe_prefix = (
             _sanitize_output_stem(name_prefix, fallback=f"video{int(video_index)}")
             if name_prefix
@@ -787,11 +860,15 @@ def _extract_video_frames(
     )
     prefix = f"{safe_prefix}_" if safe_prefix else ""
     try:
+        current_pos = -1
         for fidx in sorted(set(int(f) for f in frame_indices if int(f) >= 0)):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(fidx))
+            if fidx != current_pos:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(fidx))
             ok, frame = cap.read()
             if not ok or frame is None:
+                current_pos = -1
                 continue
+            current_pos = fidx + 1
             fname = f"{prefix}{fidx:09d}{image_ext}"
             fpath = (out_root / fname).resolve()
             if fpath.parent != out_root:
@@ -1255,6 +1332,39 @@ def _read_zip_member_bounded(
     return b"".join(chunks)
 
 
+def _extract_zip_member_to_file(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    target_path: Path,
+    *,
+    max_bytes: int,
+) -> Path:
+    """Stream a ZIP member to ``target_path`` with bounded decompressed byte count."""
+    if not _is_safe_zip_member_name(info.filename):
+        raise ValueError(f"Unsafe path in ZIP archive: {info.filename!r}")
+    if info.file_size > max_bytes:
+        raise ValueError(
+            f"ZIP member '{info.filename}' exceeds safety size limit ({max_bytes} bytes)."
+        )
+    total = 0
+    try:
+        with zf.open(info, "r") as src_fh, target_path.open("wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"Decompressed ZIP member '{info.filename}' exceeds safety limit ({max_bytes} bytes)."
+                    )
+                dst_fh.write(chunk)
+    except Exception:
+        target_path.unlink(missing_ok=True)
+        raise
+    return target_path
+
+
 def _find_zip_hdf5_member(zf: zipfile.ZipFile) -> Optional[zipfile.ZipInfo]:
     preferred: List[zipfile.ZipInfo] = []
     other: List[zipfile.ZipInfo] = []
@@ -1376,6 +1486,14 @@ def _parse_sleap_json_labels(
             f"No skeletons found in SLEAP JSON payload inside {source_path.name}."
         )
 
+    raw_skels_top = payload.get("skeletons") or []
+    skel_obj_to_idx: Dict[int, int] = {}
+    if isinstance(raw_skels_top, list):
+        for s_i, s_raw in enumerate(raw_skels_top):
+            s_obj = resolve_ref(s_raw)
+            if isinstance(s_obj, dict):
+                skel_obj_to_idx[id(s_obj)] = s_i
+
     # Parse videos
     raw_videos = payload.get("videos") or []
     video_entries: List[Dict[str, Any]] = []
@@ -1471,8 +1589,12 @@ def _parse_sleap_json_labels(
             sk_ref = inst.get("skeleton")
             if isinstance(sk_ref, (int, np.integer)):
                 sk_id = int(sk_ref)
-            elif isinstance(sk_ref, dict) and isinstance(sk_ref.get("id"), int):
-                sk_id = int(sk_ref["id"])
+            elif isinstance(sk_ref, dict):
+                sk_resolved = resolve_ref(sk_ref)
+                if isinstance(sk_resolved, dict) and id(sk_resolved) in skel_obj_to_idx:
+                    sk_id = skel_obj_to_idx[id(sk_resolved)]
+                elif isinstance(sk_ref.get("id"), int):
+                    sk_id = int(sk_ref["id"])
             sk_id = sk_id if 0 <= sk_id < len(skeletons) else 0
             sk = skeletons[sk_id]
 
@@ -1606,15 +1728,25 @@ def _parse_sleap_json_labels(
 
     video_names: Dict[int, str] = {}
     video_paths: Dict[int, str] = {}
+    used_vnames: set[str] = set()
     for vid in selected_videos:
         fname = _video_filename_for(vid)
         if fname:
             video_paths[vid] = fname
-            video_names[vid] = sanitize_filename_token(
+            base_vname = sanitize_filename_token(
                 Path(fname.replace("\\", "/")).stem, fallback=f"video{vid}"
             )
         else:
-            video_names[vid] = f"video{vid}"
+            base_vname = f"video{vid}"
+        cand_vname = base_vname
+        if cand_vname in used_vnames:
+            cand_vname = f"{base_vname}_video{vid}"
+            suffix_i = 2
+            while cand_vname in used_vnames:
+                cand_vname = f"{base_vname}_video{vid}_{suffix_i}"
+                suffix_i += 1
+        used_vnames.add(cand_vname)
+        video_names[vid] = cand_vname
 
     frames = [
         PoseFrame(
@@ -1674,12 +1806,11 @@ def read_sleap_zip(
     with zipfile.ZipFile(path, "r") as zf:
         h5_member = _find_zip_hdf5_member(zf)
         if h5_member is not None:
-            raw_h5 = _read_zip_member_bounded(
-                zf, h5_member, max_bytes=_MAX_ZIP_HDF5_BYTES
-            )
             with tempfile.TemporaryDirectory(prefix="annolid_sleap_zip_") as tmpdir:
                 tmp_h5 = Path(tmpdir) / Path(h5_member.filename).name
-                tmp_h5.write_bytes(raw_h5)
+                _extract_zip_member_to_file(
+                    zf, h5_member, tmp_h5, max_bytes=_MAX_ZIP_HDF5_BYTES
+                )
                 dataset = read_sleap(
                     tmp_h5,
                     video_path=video_path,
@@ -1747,6 +1878,7 @@ def extract_sleap_zip_frames(
     frame_to_wh: Dict[Tuple[int, int], Tuple[int, int]] = {}
 
     used_vids = sorted({int(f.video_index) for f in dataset.frames})
+    used_vids_set = set(used_vids)
     multi_video = len(used_vids) > 1
     vid_names = dataset.metadata.get("video_names") or {}
 
@@ -1763,10 +1895,11 @@ def extract_sleap_zip_frames(
         h5_member_name = dataset.metadata.get("zip_embedded_h5_member")
         if isinstance(h5_member_name, str) and h5_member_name:
             info = zf.getinfo(h5_member_name)
-            raw_h5 = _read_zip_member_bounded(zf, info, max_bytes=_MAX_ZIP_HDF5_BYTES)
             with tempfile.TemporaryDirectory(prefix="annolid_sleap_zip_") as tmpdir:
                 tmp_h5 = Path(tmpdir) / Path(h5_member_name).name
-                tmp_h5.write_bytes(raw_h5)
+                _extract_zip_member_to_file(
+                    zf, info, tmp_h5, max_bytes=_MAX_ZIP_HDF5_BYTES
+                )
                 with SleapH5Reader(tmp_h5) as reader:
                     for vid in used_vids:
                         if not reader.has_embedded_frames(vid):
@@ -1799,6 +1932,8 @@ def extract_sleap_zip_frames(
                 if seg.lower().startswith("video") and seg[5:].isdigit():
                     vid = int(seg[5:])
                     break
+            if used_vids_set and vid not in used_vids_set:
+                continue
             raw_img = _read_zip_member_bounded(zf, info, max_bytes=_MAX_ZIP_IMAGE_BYTES)
             with Image.open(io.BytesIO(raw_img)) as im_raw:
                 im = im_raw.convert("RGB")
@@ -1882,6 +2017,12 @@ def write_sleap_analysis_h5(
     """
     h5py = require_h5py()
     out_path = Path(output_h5).expanduser().resolve()
+    used_vids = sorted({int(f.video_index) for f in dataset.frames})
+    if len(used_vids) > 1:
+        raise ValueError(
+            "Cannot export a multi-video PoseDataset directly to a single SLEAP .analysis.h5 "
+            f"(found video indices {used_vids}). Filter to a single video_index first."
+        )
     keypoints = dataset.resolved_keypoints()
     if not keypoints:
         raise ValueError(
